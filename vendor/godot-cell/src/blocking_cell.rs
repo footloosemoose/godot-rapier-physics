@@ -15,6 +15,11 @@
 // 2. Each borrow records which thread holds it, so a mutable borrow waits for other threads' shared borrows (gdext issue
 //    #1707: the old tracker could skip waiting and fail).
 //
+// 3. A window being closed gets priority over new borrows from threads holding none, so a stream of short borrows can't
+//    starve its owner. Like stock godot-cell, the cell can still deadlock when threads wait on each other outside it (A closes
+//    its window, waiting for B's borrow; B waits for C; C, holding nothing, waits for A's window). Rapier's only window is
+//    flush_queries on the main thread, and other threads' calls never wait on a third thread while holding a borrow.
+//
 // Every change to the inner cell's state happens under `tracker`, so the inner (single-threaded) cell only ever sees one
 // thread at a time, and it enforces what it always did: at most one accessible `&mut T`, and no `&T` beside it.
 

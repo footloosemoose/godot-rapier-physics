@@ -12,6 +12,9 @@
 //! of a shape's type or data on another thread answer from a mirror kept here for every shape, never from `physics_data()`.
 //! Any other call that reaches `physics_data()` from another thread fails there with a clear error.
 //!
+//! Data another thread sets on a shape a body or area already uses waits for the next step (see
+//! [`apply_pending_shapes`]); until then the main thread still reads the old data, other threads the new.
+//!
 //! Shape data crosses threads as [`PlainData`] (numbers, vectors and packed arrays copied into Rust values), never as a
 //! `Variant`, which godot-rust doesn't let cross threads.
 

@@ -2590,7 +2590,8 @@ impl RapierPhysicsServerImpl {
     /// physics state is not synchronized.
     pub(super) fn free_rid(&mut self, rid: Rid) {
         if off_thread::on_main_thread() {
-            apply_pending_shapes();
+            // All of it: data held for this shape would otherwise land on it after it's gone.
+            apply_all_pending_shapes();
             self.free_rid_now(rid);
         } else {
             off_thread::queue_free(rid);
