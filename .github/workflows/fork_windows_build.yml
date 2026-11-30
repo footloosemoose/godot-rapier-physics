@@ -1,0 +1,10 @@
+# Fork only (not for upstream): runs upstream's Windows build on fix/off-thread-calls's source, without the rest of
+# the runner (static checks, other platforms).
+name: Fork Windows build
+on:
+  push:
+    branches: ["ci/windows-off-thread-calls"]
+jobs:
+  windows-build:
+    name: Windows
+    uses: ./.github/workflows/windows_builds.yml
