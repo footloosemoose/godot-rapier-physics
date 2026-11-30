@@ -41,7 +41,9 @@ hashbrown = { version = "0.16", features=["inline-more", "default-hasher", "allo
 
 num_cpus = { version = "1", optional = true }
 
-godot = { version = "0.5.4" }
+# experimental-threads: Godot calls the physics server from other threads (resource loading); see
+# src/servers/rapier_off_thread.rs and vendor/godot-cell (patched to let other threads in during a callback window).
+godot = { version = "0.5.4", features = ["experimental-threads"] }
 glamx = { version = "0.3", default-features = false, features = ["scalar-math"], optional = true }
 
 # Since rapier 0.35, `enhanced-determinism` costs no measurable performance and composes
@@ -77,3 +79,7 @@ opt-level = 1
 
 [package.metadata.docs.rs]
 license-file = "LICENSE"
+
+[patch.crates-io]
+# godot-cell 0.5.5 with the blocking cell fixed for threads (vendor/godot-cell/src/blocking_cell.rs explains).
+godot-cell = { path = "vendor/godot-cell" }

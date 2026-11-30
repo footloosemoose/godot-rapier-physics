@@ -687,7 +687,10 @@ impl StateManager {
             // For the Godot encodings, that means the state is stored in Variants; for bincode, it's just references to the raw state objects.
             // From this point, we need to build either a Godot dictionary (for JSON or GodotBase4 encoding) or a nested Rust Hashmap, for Bincode.
             let physics_server_index: i64 = try_rapier_physics_server()
-                .map(|physics_singleton| physics_singleton.bind().implementation.id as i64)
+                .map(|_| {
+                    crate::servers::rapier_physics_server_impl::apply_pending_shapes();
+                    crate::servers::rapier_off_thread::current_id() as i64
+                })
                 .unwrap_or(0);
             let Some(space_state) = self.get_physics_node_state(in_space) else {
                 godot_error!("Failed to export space state for RID {}!", in_space);

@@ -428,6 +428,7 @@ macro_rules! make_rapier_server_godot_impl {
 
             #[cfg(feature = "serde-serialize")]
             pub fn fetch_state_internal<'a>(physics_object: Rid) -> Option<ObjectExportState<'a>> {
+                $crate::servers::rapier_physics_server_impl::apply_pending_shapes();
                 let physics_data = physics_data();
                 use $crate::joints::rapier_joint::IRapierJoint;
                 use $crate::shapes::rapier_shape::IRapierShape;
@@ -453,6 +454,7 @@ macro_rules! make_rapier_server_godot_impl {
 
             #[cfg(feature = "serde-serialize")]
             pub fn load_state_internal(physics_object: Rid, data: ObjectImportState) {
+                $crate::servers::rapier_physics_server_impl::apply_pending_shapes();
                 let physics_data = physics_data();
                 use $crate::joints::rapier_joint::IRapierJoint;
                 use $crate::servers::rapier_physics_singleton::insert_id_rid;
@@ -899,16 +901,20 @@ macro_rules! make_rapier_server_godot_impl {
                 let Some(physics_singleton) = try_rapier_physics_server() else {
                     return 0;
                 };
-                return physics_singleton.bind().implementation.id as i64;
+                let _ = physics_singleton;
+                $crate::servers::rapier_physics_server_impl::apply_pending_shapes();
+                return $crate::servers::rapier_off_thread::current_id() as i64;
             }
 
             #[func]
             /// Set the global id of the physics server.
             pub fn set_global_id(id: i64) {
-                let Some(mut physics_singleton) = try_rapier_physics_server() else {
+                let Some(physics_singleton) = try_rapier_physics_server() else {
                     return;
                 };
-                physics_singleton.bind_mut().implementation.id = id as u64;
+                let _ = physics_singleton;
+                $crate::servers::rapier_physics_server_impl::apply_pending_shapes();
+                $crate::servers::rapier_off_thread::set_current_id(id as u64);
             }
 
             #[func]

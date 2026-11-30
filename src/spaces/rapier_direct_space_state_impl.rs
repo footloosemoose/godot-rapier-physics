@@ -306,6 +306,7 @@ impl RapierDirectSpaceStateImpl {
         max_results: i32,
         physics_data: &PhysicsData,
     ) -> i32 {
+        crate::servers::rapier_physics_server_impl::apply_pending_shapes();
         if max_results <= 0 {
             return 0;
         }
@@ -411,6 +412,7 @@ impl RapierDirectSpaceStateImpl {
         closest_unsafe: RawPtr<*mut f64>,
         physics_data: &PhysicsData,
     ) -> bool {
+        crate::servers::rapier_physics_server_impl::apply_pending_shapes();
         let Some(shape) = physics_data.shapes.get(&shape_rid) else {
             return false;
         };
@@ -471,6 +473,7 @@ impl RapierDirectSpaceStateImpl {
         result_count: RawPtr<*mut i32>,
         physics_data: &PhysicsData,
     ) -> bool {
+        crate::servers::rapier_physics_server_impl::apply_pending_shapes();
         if !result_count.ptr().is_null() {
             unsafe { *result_count.ptr() = 0 };
         }
@@ -540,6 +543,7 @@ impl RapierDirectSpaceStateImpl {
         rest_info: RawPtr<*mut PhysicsServerExtensionShapeRestInfo>,
         physics_data: &PhysicsData,
     ) -> bool {
+        crate::servers::rapier_physics_server_impl::apply_pending_shapes();
         let Some(shape) = physics_data.shapes.get(&shape_rid) else {
             return false;
         };

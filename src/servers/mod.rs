@@ -6,6 +6,7 @@ use crate::types::PhysicsServer;
 /// The plugin version, as printed on startup and reported by the server's `get_version`.
 pub(crate) const PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub mod rapier_math;
+pub mod rapier_off_thread;
 #[cfg(feature = "dim2")]
 pub mod rapier_physics_server_2d;
 #[cfg(feature = "dim3")]
