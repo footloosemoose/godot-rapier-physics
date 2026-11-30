@@ -1,3 +1,4 @@
+use crate::servers::rapier_off_thread::main_thread_call;
 use godot::classes::native::*;
 use godot::classes::*;
 use godot::meta::conv::RawPtr;
@@ -41,6 +42,7 @@ impl IPhysicsDirectSpaceState2DExtension for RapierDirectSpaceState2D {
         hit_from_inside: bool,
         result: RawPtr<*mut PhysicsServer2DExtensionRayResult>,
     ) -> bool {
+        main_thread_call!(intersect_ray);
         let physics_data = physics_data();
         unsafe {
             self.inner.intersect_ray(
@@ -66,6 +68,7 @@ impl IPhysicsDirectSpaceState2DExtension for RapierDirectSpaceState2D {
         results: RawPtr<*mut PhysicsServer2DExtensionShapeResult>,
         max_results: i32,
     ) -> i32 {
+        main_thread_call!(intersect_point);
         let physics_data = physics_data();
         unsafe {
             self.inner.intersect_point(
@@ -93,8 +96,7 @@ impl IPhysicsDirectSpaceState2DExtension for RapierDirectSpaceState2D {
         results: RawPtr<*mut PhysicsServer2DExtensionShapeResult>,
         max_results: i32,
     ) -> i32 {
-        // Shapes other threads made are applied before the state is borrowed (rapier_off_thread.rs).
-        crate::servers::rapier_physics_server_impl::apply_pending_shapes();
+        main_thread_call!(intersect_shape, shape_rid);
         let physics_data = physics_data();
         unsafe {
             self.inner.intersect_shape(
@@ -124,8 +126,7 @@ impl IPhysicsDirectSpaceState2DExtension for RapierDirectSpaceState2D {
         closest_safe: RawPtr<*mut f64>,
         closest_unsafe: RawPtr<*mut f64>,
     ) -> bool {
-        // Shapes other threads made are applied before the state is borrowed (rapier_off_thread.rs).
-        crate::servers::rapier_physics_server_impl::apply_pending_shapes();
+        main_thread_call!(cast_motion, shape_rid);
         let physics_data = physics_data();
         unsafe {
             self.inner.cast_motion(
@@ -156,8 +157,7 @@ impl IPhysicsDirectSpaceState2DExtension for RapierDirectSpaceState2D {
         max_results: i32,
         result_count: RawPtr<*mut i32>,
     ) -> bool {
-        // Shapes other threads made are applied before the state is borrowed (rapier_off_thread.rs).
-        crate::servers::rapier_physics_server_impl::apply_pending_shapes();
+        main_thread_call!(collide_shape, shape_rid);
         let physics_data = physics_data();
         unsafe {
             self.inner.collide_shape(
@@ -187,8 +187,7 @@ impl IPhysicsDirectSpaceState2DExtension for RapierDirectSpaceState2D {
         collide_with_areas: bool,
         rest_info: RawPtr<*mut PhysicsServer2DExtensionShapeRestInfo>,
     ) -> bool {
-        // Shapes other threads made are applied before the state is borrowed (rapier_off_thread.rs).
-        crate::servers::rapier_physics_server_impl::apply_pending_shapes();
+        main_thread_call!(rest_info, shape_rid);
         let physics_data = physics_data();
         unsafe {
             self.inner.rest_info(

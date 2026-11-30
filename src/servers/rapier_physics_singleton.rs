@@ -35,13 +35,13 @@ unsafe impl Sync for PhysicsDataCell {}
 static PHYSICS_SINGLETON: PhysicsDataCell = PhysicsDataCell {
     data: UnsafeCell::new(None),
 };
-/// All physics state. Main thread only: other threads' shape calls go through rapier_off_thread.rs, and any other call from
-/// another thread stops here (godot-rust reports the panic as an error and the call returns its default).
+/// The physics state is only accessed on the main thread. Virtual calls from other threads
+/// go through rapier_off_thread.rs.
 pub fn physics_data() -> &'static mut PhysicsData {
-    if !super::rapier_off_thread::on_main_thread() {
-        panic!("Rapier physics was called off the main thread. Only creating shapes, setting their data, reading them and freeing \
-            are supported there; make other physics server calls (or instantiate physics nodes) on the main thread.");
-    }
+    assert!(
+        super::rapier_off_thread::on_main_thread(),
+        "Rapier physics was called off the main thread"
+    );
     unsafe {
         let data_ptr = PHYSICS_SINGLETON.data.get();
         if (*data_ptr).is_none() {

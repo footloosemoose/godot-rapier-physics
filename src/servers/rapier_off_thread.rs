@@ -1,24 +1,10 @@
-//! Physics server calls Godot makes from other threads.
+//! Rapier's equivalent of Godot's PhysicsServerWrapMT command queue.
 //!
-//! Godot creates, configures and frees shapes on whichever thread loads a resource: `ResourceLoader.load_threaded_request`,
-//! the editor's script-docs rebuild (it compiles every script on a loader thread, resolving preloads) and any `Thread`. A
-//! Shape2D/Shape3D constructor calls `*_shape_create` and `shape_set_data`, its setters call `shape_set_data` and its
-//! destructor `free_rid` (scene/resources/2d/*shape_2d.cpp, 3d/*shape_3d.cpp).
-//!
-//! All physics state lives in `physics_data()`, which only the main thread may touch. So on another thread those calls never
-//! reach it: a shape's RID is allocated at once (an atomic counter in Godot), and its creation and data are queued here, to be
-//! applied by the main thread before anything there can look the shape up ([`apply_pending_shapes`]). Frees are queued too
-//! and applied at the next step (as upstream's #660 does), since a free can drop state an outer call is still using. Reads
-//! of a shape's type or data on another thread answer from a mirror kept here for every shape, never from `physics_data()`.
-//! Any other call that reaches `physics_data()` from another thread fails there with a clear error.
-//!
-//! Data another thread sets on a shape a body or area already uses waits for the next step (see
-//! [`apply_pending_shapes`]); until then the main thread still reads the old data, other threads the new.
-//!
-//! Shape data crosses threads as [`PlainData`] (numbers, vectors and packed arrays copied into Rust values), never as a
-//! `Variant`, which godot-rust doesn't let cross threads.
-
-use std::cell::Cell;
+//! Workers reserve RIDs and enqueue writes without waiting for the main thread. A waiting getter
+//! would hold the GDExtension server's borrow and could deadlock a main thread joining a worker.
+//! Shape getters use plain data in a mirror so resource loaders can read their own writes.
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -27,11 +13,14 @@ use godot::classes::physics_server_2d::ShapeType;
 #[cfg(feature = "dim3")]
 use godot::classes::physics_server_3d::ShapeType;
 use godot::prelude::*;
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
+
+use super::rapier_physics_server_impl::{RapierPhysicsServerImpl, create_shape_now};
 
 thread_local! {
     /// 0 = not known yet, 1 = another thread, 2 = the main thread.
     static ON_MAIN: Cell<u8> = const { Cell::new(0) };
+    static DEPTH: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Whether this is Godot's main thread (cached per thread: `physics_data()` asks on every call).
@@ -46,7 +35,7 @@ pub fn on_main_thread() -> bool {
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
-/// A new id for a physics object (the counter `RapierPhysicsServerImpl` kept, here so the queue can be applied without it).
+/// A new internal id for a physics object.
 pub fn next_id() -> u64 {
     NEXT_ID.fetch_add(1, Ordering::Relaxed) + 1
 }
@@ -209,157 +198,320 @@ struct Mirror {
     data: Option<PlainData>,
 }
 
-enum Pending {
-    Create(Rid, ShapeKind),
-    SetData(Rid, PlainData),
-}
+type Command = Box<dyn FnOnce(&mut RapierPhysicsServerImpl) + Send>;
 
 #[derive(Default)]
 struct OffThread {
-    shapes: Vec<Pending>,
-    frees: Vec<Rid>,
+    commands: VecDeque<Command>,
+    pending_creates: HashSet<Rid>,
+    queued_writes: HashSet<Rid>,
     mirror: HashMap<Rid, Mirror>,
+    closed: bool,
 }
 
 static STATE: Mutex<Option<OffThread>> = Mutex::new(None);
-/// True while `shapes` holds work, so the main thread's check is one load.
-static SHAPES_PENDING: AtomicBool = AtomicBool::new(false);
+static HAS_COMMANDS: AtomicBool = AtomicBool::new(false);
 
 fn with_state<R>(f: impl FnOnce(&mut OffThread) -> R) -> R {
-    // A panic while the lock was held leaves plain data behind: keep using it.
-    let mut state = STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut state = STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     f(state.get_or_insert_with(OffThread::default))
 }
 
-/// On another thread: queue a shape's creation (its RID is already allocated).
-pub fn queue_create(rid: Rid, kind: ShapeKind) {
+impl OffThread {
+    fn push(&mut self, rids: &[Rid], command: Command) {
+        self.queued_writes
+            .extend(rids.iter().copied().filter(|rid| rid.is_valid()));
+        self.commands.push_back(command);
+        HAS_COMMANDS.store(true, Ordering::Release);
+    }
+}
+
+/// Only owned Godot arguments to queued calls use this. With experimental-threads, the
+/// bindings accept the arguments on the calling thread and Godot's reference counts are atomic.
+/// As with Godot's own server queue, the caller must supply payloads valid for use and destruction
+/// on the server thread. For Rust callbacks that means Callable::from_sync_fn (or RustCallable).
+/// We only move the handle in transit and unwrap or drop it on the main thread.
+pub(super) struct SendBox<T>(Option<T>);
+
+// SAFETY: callers pass owned Godot arguments allowed across the server boundary described above.
+// The private field is only used or destroyed once the handle reaches the main thread.
+unsafe impl<T> Send for SendBox<T> {}
+
+impl<T> SendBox<T> {
+    /// SAFETY: The Godot handle and the value behind it must be valid to use and drop on
+    /// the server thread. In particular, a callable must allow main-thread invocation.
+    pub(super) unsafe fn new(value: T) -> Self {
+        Self(Some(value))
+    }
+
+    pub(super) fn into_inner(mut self) -> T {
+        assert!(on_main_thread());
+        self.0.take().unwrap()
+    }
+}
+
+impl<T> Drop for SendBox<T> {
+    fn drop(&mut self) {
+        if let Some(value) = self.0.take() {
+            if !on_main_thread() {
+                // A wrong-thread drop would run T's destructor during unwinding.
+                std::mem::forget(value);
+                panic!("A queued physics argument was dropped off the main thread");
+            }
+            drop(value);
+        }
+    }
+}
+
+pub(super) fn enqueue(rids: &[Rid], make: impl FnOnce() -> Command) {
+    // If shutdown has started, drop the original arguments outside the lock, on the caller.
+    let mut make = Some(make);
     with_state(|state| {
-        state.shapes.push(Pending::Create(rid, kind));
-        state.mirror.insert(
-            rid,
-            Mirror {
-                shape_type: kind.shape_type(),
-                data: None,
-            },
-        );
-        SHAPES_PENDING.store(true, Ordering::Release);
+        if !state.closed {
+            state.push(rids, make.take().unwrap()());
+        }
     });
 }
 
-/// On another thread: queue new data for a shape. False if the data holds a type shapes never use (nothing is queued).
-pub fn queue_set_data(rid: Rid, data: &Variant) -> bool {
-    let Some(plain) = PlainData::from_variant(data) else {
-        return false;
+pub(super) fn create(
+    server: &RefCell<RapierPhysicsServerImpl>,
+    shape: Option<ShapeKind>,
+    create_with_rid: impl FnOnce(&mut RapierPhysicsServerImpl, Rid) + Send + 'static,
+) -> Rid {
+    drain(server);
+    let rid = godot::global::rid_from_int64(godot::global::rid_allocate_id());
+    let mirror = shape.map(|kind| Mirror {
+        shape_type: kind.shape_type(),
+        data: None,
+    });
+    if on_main_thread() {
+        create_with_rid(&mut server.borrow_mut(), rid);
+        if let Some(mirror) = mirror {
+            with_state(|state| state.mirror.insert(rid, mirror));
+        }
+        return rid;
+    }
+    with_state(|state| {
+        if state.closed {
+            return Rid::Invalid;
+        }
+        state.pending_creates.insert(rid);
+        if let Some(mirror) = mirror {
+            state.mirror.insert(rid, mirror);
+        }
+        state.push(
+            &[],
+            Box::new(move |server| {
+                create_with_rid(server, rid);
+                with_state(|state| state.pending_creates.remove(&rid));
+            }),
+        );
+        rid
+    })
+}
+
+pub(super) fn create_shape(server: &RefCell<RapierPhysicsServerImpl>, kind: ShapeKind) -> Rid {
+    create(server, Some(kind), move |_, rid| {
+        create_shape_now(rid, kind)
+    })
+}
+
+pub(super) fn queue_shape_data(rid: Rid, data: &Variant) {
+    let Some(data) = PlainData::from_variant(data) else {
+        godot_error!("shape_set_data: off the main thread, shape data must contain plain values");
+        return;
     };
     with_state(|state| {
-        if let Some(mirror) = state.mirror.get_mut(&rid) {
-            mirror.data = Some(plain.clone());
+        if state.closed {
+            return;
         }
-        state.shapes.push(Pending::SetData(rid, plain));
-        SHAPES_PENDING.store(true, Ordering::Release);
-    });
-    true
-}
-
-/// On another thread: queue a free for the next step.
-pub fn queue_free(rid: Rid) {
-    with_state(|state| state.frees.push(rid));
-}
-
-/// On the main thread: record a shape it created, so other threads can read it.
-pub fn mirror_created(rid: Rid, kind: ShapeKind) {
-    with_state(|state| {
-        state.mirror.insert(
-            rid,
-            Mirror {
-                shape_type: kind.shape_type(),
-                data: None,
-            },
+        if let Some(mirror) = state.mirror.get_mut(&rid) {
+            mirror.data = Some(data.clone());
+        }
+        state.push(
+            &[rid],
+            Box::new(move |server| server.shape_set_data_now(rid, data.to_variant())),
         );
     });
 }
 
-/// On the main thread: record a shape's new data (None if it can't be copied: other threads then read nil). If another
-/// thread queued data for it since, that data is applied after this and is what the mirror keeps.
-pub fn mirror_set_data(rid: Rid, data: &Variant) {
+pub(super) fn mirror_set_data(rid: Rid, data: &Variant) {
     let plain = PlainData::from_variant(data);
     with_state(|state| {
-        let queued_since = state.shapes.iter().any(|op| matches!(op, Pending::SetData(id, _) if *id == rid));
-        if let Some(mirror) = state.mirror.get_mut(&rid)
-            && !queued_since
-        {
+        if let Some(mirror) = state.mirror.get_mut(&rid) {
             mirror.data = plain;
         }
     });
 }
 
-/// On the main thread: a shape is gone.
-pub fn mirror_freed(rid: Rid) {
-    with_state(|state| {
-        state.mirror.remove(&rid);
-    });
-}
-
-/// On another thread: a shape's type, as `shape_get_type` answers it (None: not a shape).
-pub fn mirrored_type(rid: Rid) -> Option<ShapeType> {
+pub(super) fn mirrored_type(rid: Rid) -> ShapeType {
     with_state(|state| state.mirror.get(&rid).map(|mirror| mirror.shape_type))
+        .unwrap_or(ShapeType::CUSTOM)
 }
 
-/// On another thread: a shape's data, as `shape_get_data` answers it.
-pub fn mirrored_data(rid: Rid) -> Variant {
-    // Copied out under the lock; the Variant is built after it is released.
-    let data = with_state(|state| state.mirror.get(&rid).and_then(|mirror| mirror.data.clone()));
-    data.map_or(Variant::nil(), |data| data.to_variant())
-}
-
-/// On the main thread: the queued shape creations and data, in order. `create` makes a shape; `set_data` gives one data.
-/// Unless `all`, data for a shape something already uses (`in_use`) stays queued for the step, with any later data for it:
-/// applying it tells its owners, which a query from inside a physics callback mustn't do mid-flush. Cheap when nothing is
-/// queued; does nothing off the main thread. Call it before any lookup of a shape by RID.
-pub fn apply_pending_shapes(
-    all: bool,
-    mut create: impl FnMut(Rid, ShapeKind),
-    mut set_data: impl FnMut(Rid, Variant),
-    in_use: impl Fn(Rid) -> bool,
-) {
-    if !on_main_thread() || !SHAPES_PENDING.load(Ordering::Acquire) {
-        return;
-    }
-    let pending = with_state(|state| {
-        // Cleared under the lock that takes the queue, so a push in between isn't lost.
-        SHAPES_PENDING.store(false, Ordering::Release);
-        std::mem::take(&mut state.shapes)
+pub(super) fn mirrored_data(rid: Rid) -> Variant {
+    let plain = with_state(|state| {
+        state
+            .mirror
+            .get(&rid)
+            .and_then(|mirror| mirror.data.clone())
     });
-    let mut kept = Vec::new();
-    for op in pending {
-        match op {
-            Pending::Create(rid, kind) => create(rid, kind),
-            Pending::SetData(rid, data) => {
-                let held = kept.iter().any(|op| matches!(op, Pending::SetData(id, _) if *id == rid));
-                if !all && (held || in_use(rid)) {
-                    kept.push(Pending::SetData(rid, data));
-                } else {
-                    set_data(rid, data.to_variant());
-                }
+    plain.map_or_else(Variant::nil, |data| data.to_variant())
+}
+
+pub(super) fn mirror_freed(rid: Rid) {
+    with_state(|state| state.mirror.remove(&rid));
+}
+
+pub(super) fn nothing_pending() -> bool {
+    !HAS_COMMANDS.load(Ordering::Acquire)
+}
+
+pub(crate) struct CallScope;
+
+pub(crate) fn enter_scope() -> CallScope {
+    DEPTH.with(|depth| depth.set(depth.get() + 1));
+    CallScope
+}
+
+impl Drop for CallScope {
+    fn drop(&mut self) {
+        DEPTH.with(|depth| depth.set(depth.get() - 1));
+    }
+}
+
+fn nested() -> bool {
+    DEPTH.with(|depth| depth.get() != 0)
+}
+
+pub(super) fn can_drain() -> bool {
+    on_main_thread() && !nested() && !nothing_pending()
+}
+
+pub(super) fn drain(server: &RefCell<RapierPhysicsServerImpl>) {
+    if can_drain() {
+        let _scope = enter_scope();
+        let mut server = server.borrow_mut();
+        while let Some(command) = with_state(|state| {
+            let command = state.commands.pop_front();
+            if command.is_none() {
+                state.queued_writes.clear();
             }
+            HAS_COMMANDS.store(!state.commands.is_empty(), Ordering::Release);
+            command
+        }) {
+            // Run and drop the captured Godot values outside the queue lock.
+            command(&mut server);
         }
     }
-    if !kept.is_empty() {
-        with_state(|state| {
-            // Ahead of anything queued meanwhile, which came later.
-            kept.append(&mut state.shapes);
-            state.shapes = kept;
-            SHAPES_PENDING.store(true, Ordering::Release);
-        });
+}
+
+pub(crate) fn drain_singleton() {
+    if can_drain()
+        && let Some(server) = super::try_rapier_physics_server()
+    {
+        drain(&server.bind().implementation);
     }
 }
 
-/// On the main thread, at a step: the queued frees.
-pub fn take_pending_frees() -> Vec<Rid> {
-    with_state(|state| std::mem::take(&mut state.frees))
+pub(super) fn open_queue() {
+    with_state(|state| state.closed = false);
 }
 
-/// Whether nothing is queued (the id counter may only restart from 0 then).
-pub fn nothing_pending() -> bool {
-    with_state(|state| state.shapes.is_empty() && state.frees.is_empty())
+pub(super) fn close_queue() {
+    with_state(|state| state.closed = true);
 }
+
+pub(super) fn should_queue(rids: &[Rid]) -> bool {
+    !on_main_thread()
+        || (nested()
+            && !rids.is_empty()
+            && with_state(|state| {
+                // A nested write must follow a queued create or any queued write touching its RIDs.
+                // Otherwise a clear can run before a queued add, or the shape mirror can go stale.
+                rids.iter().any(|rid| {
+                    state.pending_creates.contains(rid) || state.queued_writes.contains(rid)
+                })
+            }))
+}
+
+pub(crate) fn require_main(call: &str) -> bool {
+    if !on_main_thread() {
+        godot_error!("{call}: Rapier physics was called off the main thread");
+        return false;
+    }
+    true
+}
+
+pub(crate) fn rid_ready(call: &str, rids: &[Rid]) -> bool {
+    rids.is_empty() || rids_ready(call, rids.iter().copied())
+}
+
+pub(super) fn rids_ready(call: &str, rids: impl IntoIterator<Item = Rid>) -> bool {
+    if nested()
+        && with_state(|state| {
+            rids.into_iter()
+                .any(|rid| state.pending_creates.contains(&rid))
+        })
+    {
+        godot_error!("{call}: a Rapier RID's creation is still queued");
+        return false;
+    }
+    true
+}
+
+// Keep each virtual's RID arguments visible where it chooses between queuing and running now.
+macro_rules! server_set {
+    ($this:ident, [$($rid:ident),*], $method:ident($($arg:ident),* $(,)?) $(; $($transfer:ident),+)?) => {{
+        let implementation = &$this.implementation;
+        $crate::servers::rapier_off_thread::drain(implementation);
+        if $crate::servers::rapier_off_thread::should_queue(&[$($rid),*]) {
+            $crate::servers::rapier_off_thread::enqueue(&[$($rid),*], move || {
+                $(
+                    // Godot's server API requires arguments usable on the server thread.
+                    $(let $transfer = unsafe { $crate::servers::rapier_off_thread::SendBox::new($transfer) };)+
+                )?
+                Box::new(move |server| {
+                    $( $(let $transfer = $transfer.into_inner();)+ )?
+                    server.$method($($arg),*);
+                })
+            });
+        } else {
+            implementation.borrow_mut().$method($($arg),*);
+        }
+    }};
+}
+pub(super) use server_set;
+
+// Used by main-thread-only static extensions and direct state virtuals.
+macro_rules! main_thread_call {
+    ($call:ident $(, $rid:ident)* $(; $fallback:expr)?) => {
+        if !$crate::servers::rapier_off_thread::require_main(stringify!($call)) {
+            return $crate::servers::rapier_off_thread::main_thread_call!(@default $($fallback)?);
+        }
+        $crate::servers::rapier_off_thread::drain_singleton();
+        if !$crate::servers::rapier_off_thread::rid_ready(stringify!($call), &[$($rid),*]) {
+            return $crate::servers::rapier_off_thread::main_thread_call!(@default $($fallback)?);
+        }
+    };
+    (@default $fallback:expr) => { $fallback };
+    (@default) => { Default::default() };
+}
+pub(crate) use main_thread_call;
+
+macro_rules! server_read {
+    ($this:ident, $call:ident, [$($rid:ident),*] $(, $default:expr)?) => {
+        if !$crate::servers::rapier_off_thread::require_main(stringify!($call)) {
+            return server_read!(@default $($default)?);
+        }
+        $crate::servers::rapier_off_thread::drain(&$this.implementation);
+        if !$crate::servers::rapier_off_thread::rid_ready(stringify!($call), &[$($rid),*]) {
+            return server_read!(@default $($default)?);
+        }
+    };
+    (@default $default:expr) => { $default };
+    (@default) => { Default::default() };
+}
+pub(super) use server_read;

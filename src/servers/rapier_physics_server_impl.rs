@@ -7,8 +7,6 @@ use godot::classes::physics_server_2d::*;
 use godot::classes::physics_server_3d;
 #[cfg(feature = "dim3")]
 use godot::classes::physics_server_3d::*;
-use godot::global::rid_allocate_id;
-use godot::global::rid_from_int64;
 use godot::meta::conv::RawPtr;
 use godot::prelude::*;
 
@@ -61,6 +59,7 @@ pub struct RapierPhysicsServerImpl {
     pub stepped: bool,
     pub flushing_queries: bool,
     doing_sync: bool,
+    pending_frees: Vec<Rid>,
     active_objects: i32,
     length_unit: real,
     max_ccd_substeps: usize,
@@ -80,25 +79,13 @@ impl RapierPhysicsServerImpl {
         off_thread::next_id()
     }
 
-    /// Creates a shape: now on the main thread, queued on any other (see rapier_off_thread.rs).
-    fn shape_create(&mut self, kind: ShapeKind) -> Rid {
-        let rid = rid_from_int64(rid_allocate_id());
-        if off_thread::on_main_thread() {
-            apply_pending_shapes();
-            create_shape_now(rid, kind);
-            off_thread::mirror_created(rid, kind);
-        } else {
-            off_thread::queue_create(rid, kind);
-        }
-        rid
-    }
-
     pub(super) fn default() -> Self {
         Self {
             active: true,
             stepped: false,
             flushing_queries: false,
             doing_sync: false,
+            pending_frees: Vec::new(),
             active_objects: 0,
             length_unit: RapierProjectSettings::get_length_unit(),
             max_ccd_substeps: RapierProjectSettings::get_solver_max_ccd_substeps() as usize,
@@ -123,95 +110,27 @@ impl RapierPhysicsServerImpl {
         }
     }
 
-    pub(super) fn world_boundary_shape_create(&mut self) -> Rid {
-        self.shape_create(ShapeKind::WorldBoundary)
-    }
-
-    pub(super) fn separation_ray_shape_create(&mut self) -> Rid {
-        self.shape_create(ShapeKind::SeparationRay)
-    }
-
-    #[cfg(feature = "dim2")]
-    pub(super) fn segment_shape_create(&mut self) -> Rid {
-        self.shape_create(ShapeKind::Segment)
-    }
-
-    pub(super) fn circle_shape_create(&mut self) -> Rid {
-        self.shape_create(ShapeKind::Circle)
-    }
-
-    pub(super) fn rectangle_shape_create(&mut self) -> Rid {
-        self.shape_create(ShapeKind::Rectangle)
-    }
-
-    pub(super) fn capsule_shape_create(&mut self) -> Rid {
-        self.shape_create(ShapeKind::Capsule)
-    }
-
-    #[cfg(feature = "dim3")]
-    pub(super) fn cylinder_shape_create(&mut self) -> Rid {
-        self.shape_create(ShapeKind::Cylinder)
-    }
-
-    pub(super) fn convex_polygon_shape_create(&mut self) -> Rid {
-        self.shape_create(ShapeKind::ConvexPolygon)
-    }
-
-    #[cfg(feature = "dim2")]
-    pub(super) fn concave_polygon_shape_create(&mut self) -> Rid {
-        self.shape_create(ShapeKind::ConcavePolygon)
-    }
-
-    #[cfg(feature = "dim3")]
-    pub(super) fn concave_polygon_shape_create(&mut self) -> Rid {
-        self.shape_create(ShapeKind::ConcavePolygon)
-    }
-
-    #[cfg(feature = "dim3")]
-    pub(super) fn heightmap_shape_create(&mut self) -> Rid {
-        self.shape_create(ShapeKind::HeightMap)
-    }
-
-    pub(super) fn shape_set_data(&mut self, shape: Rid, data: Variant) {
-        if !off_thread::on_main_thread() {
-            if !off_thread::queue_set_data(shape, &data) {
-                godot_error!("Shape data set off the main thread must be plain values (numbers, vectors, arrays, dictionaries)");
+    pub(super) fn shape_set_data_now(&mut self, shape: Rid, data: Variant) {
+        {
+            let physics_data = physics_data();
+            let mut owners = None;
+            let mut shape_id = RapierId::default();
+            if let Some(shape) = physics_data.shapes.get_mut(&shape) {
+                shape_id = shape.get_base().get_id();
+                shape.set_data(data, &mut physics_data.physics_engine);
+                owners = Some(shape.get_base().get_owners().clone());
             }
-            return;
-        }
-        apply_all_pending_shapes();
-        off_thread::mirror_set_data(shape, &data);
-        set_shape_data_now(shape, data);
-    }
-}
-
-/// Applies a shape's data (main thread).
-fn set_shape_data_now(shape: Rid, data: Variant) {
-    {
-        let physics_data = physics_data();
-        let mut owners = None;
-        let mut shape_id = RapierId::default();
-        if let Some(shape) = physics_data.shapes.get_mut(&shape) {
-            shape_id = shape.get_base().get_id();
-            shape.set_data(data, &mut physics_data.physics_engine);
-            owners = Some(shape.get_base().get_owners().clone());
-        }
-        if shape_id == RapierId::default() {
-            godot_error!("Invalid shape id");
-            return;
-        }
-        if let Some(owners) = owners {
-            RapierShapeBase::call_shape_changed(owners, shape_id, physics_data);
+            if shape_id == RapierId::default() {
+                godot_error!("Invalid shape id");
+                return;
+            }
+            if let Some(owners) = owners {
+                RapierShapeBase::call_shape_changed(owners, shape_id, physics_data);
+            }
         }
     }
-}
 
-impl RapierPhysicsServerImpl {
     pub(super) fn shape_get_type(&self, shape: Rid) -> ShapeType {
-        if !off_thread::on_main_thread() {
-            return off_thread::mirrored_type(shape).unwrap_or(ShapeType::CUSTOM);
-        }
-        apply_pending_shapes();
         let physics_data = physics_data();
         if let Some(shape) = physics_data.shapes.get(&shape) {
             return shape.get_type();
@@ -228,10 +147,6 @@ impl RapierPhysicsServerImpl {
     }
 
     pub(super) fn shape_get_data(&self, shape: Rid) -> Variant {
-        if !off_thread::on_main_thread() {
-            return off_thread::mirrored_data(shape);
-        }
-        apply_pending_shapes();
         let physics_data = physics_data();
         if let Some(shape) = physics_data.shapes.get(&shape) {
             return shape.get_data(&physics_data.physics_engine);
@@ -257,7 +172,6 @@ impl RapierPhysicsServerImpl {
         result_max: i32,
         result_count: RawPtr<*mut i32>,
     ) -> bool {
-        apply_pending_shapes();
         let physics_data = physics_data();
         if !result_count.ptr().is_null() {
             unsafe { *result_count.ptr() = 0 };
@@ -302,9 +216,8 @@ impl RapierPhysicsServerImpl {
         true
     }
 
-    pub(super) fn space_create(&mut self) -> Rid {
+    pub(super) fn space_create_with_rid(&mut self, rid: Rid) {
         let physics_data = physics_data();
-        let rid = rid_from_int64(rid_allocate_id());
         let id = self.next_id();
         RapierSpace::create(
             id,
@@ -313,7 +226,6 @@ impl RapierPhysicsServerImpl {
             &mut physics_data.spaces,
         );
         insert_id_rid(id, rid, &mut physics_data.ids);
-        rid
     }
 
     pub(super) fn space_set_active(&mut self, space_rid: Rid, active: bool) {
@@ -446,16 +358,14 @@ impl RapierPhysicsServerImpl {
         array
     }
 
-    pub(super) fn area_create(&mut self) -> Rid {
+    pub(super) fn area_create_with_rid(&mut self, rid: Rid) {
         let physics_data = physics_data();
-        let rid = rid_from_int64(rid_allocate_id());
         let id = self.next_id();
         let area = RapierArea::new(id, rid);
         insert_id_rid(area.get_base().get_id(), rid, &mut physics_data.ids);
         physics_data
             .collision_objects
             .insert(rid, RapierCollisionObject::Area(area));
-        rid
     }
 
     pub(super) fn area_set_space(&mut self, area: Rid, space: Rid) {
@@ -501,7 +411,6 @@ impl RapierPhysicsServerImpl {
         transform: Transform,
         disabled: bool,
     ) {
-        apply_pending_shapes();
         let physics_data = physics_data();
         if let Some(area) = physics_data.collision_objects.get_mut(&area)
             && let Some(shape) = physics_data.shapes.get(&shape)
@@ -519,7 +428,6 @@ impl RapierPhysicsServerImpl {
     }
 
     pub(super) fn area_set_shape(&mut self, area: Rid, shape_idx: i32, shape: Rid) {
-        apply_pending_shapes();
         let physics_data = physics_data();
         if let Some(area) = physics_data.collision_objects.get_mut(&area)
             && let Some(shape) = physics_data.shapes.get(&shape)
@@ -831,16 +739,14 @@ impl RapierPhysicsServerImpl {
         }
     }
 
-    pub(super) fn body_create(&mut self) -> Rid {
+    pub(super) fn body_create_with_rid(&mut self, rid: Rid) {
         let physics_data = physics_data();
-        let rid = rid_from_int64(rid_allocate_id());
         let id = self.next_id();
         let body = RapierBody::new(id, rid);
         insert_id_rid(body.get_base().get_id(), rid, &mut physics_data.ids);
         physics_data
             .collision_objects
             .insert(rid, RapierCollisionObject::Body(body));
-        rid
     }
 
     pub(super) fn body_set_space(&mut self, body: Rid, space: Rid) {
@@ -905,7 +811,6 @@ impl RapierPhysicsServerImpl {
         transform: Transform,
         disabled: bool,
     ) {
-        apply_pending_shapes();
         let physics_data = physics_data();
         if let Some(body) = physics_data.collision_objects.get_mut(&body)
             && let Some(body) = body.get_mut_body()
@@ -924,7 +829,6 @@ impl RapierPhysicsServerImpl {
     }
 
     pub(super) fn body_set_shape(&mut self, body: Rid, shape_idx: i32, shape: Rid) {
-        apply_pending_shapes();
         let physics_data = physics_data();
         if let Some(body) = physics_data.collision_objects.get_mut(&body)
             && let Some(body) = body.get_mut_body()
@@ -1726,16 +1630,14 @@ impl RapierPhysicsServerImpl {
         false
     }
 
-    pub(super) fn joint_create(&mut self) -> Rid {
+    pub(super) fn joint_create_with_rid(&mut self, rid: Rid) {
         let physics_data = physics_data();
-        let rid = rid_from_int64(rid_allocate_id());
         let id = self.next_id();
         let joint = RapierEmptyJoint::new(id);
         physics_data
             .joints
             .insert(rid, RapierJoint::RapierEmptyJoint(joint));
         insert_id_rid(id, rid, &mut physics_data.ids);
-        rid
     }
 
     pub(super) fn joint_clear(&mut self, rid: Rid) {
@@ -2586,26 +2488,17 @@ impl RapierPhysicsServerImpl {
         }
     }
 
-    /// Frees from other threads, such as the .NET finalizer, wait for the next step because the
-    /// physics state is not synchronized.
-    pub(super) fn free_rid(&mut self, rid: Rid) {
-        if off_thread::on_main_thread() {
-            // All of it: data held for this shape would otherwise land on it after it's gone.
-            apply_all_pending_shapes();
-            self.free_rid_now(rid);
-        } else {
-            off_thread::queue_free(rid);
-        }
+    pub(super) fn defer_free(&mut self, rid: Rid) {
+        self.pending_frees.push(rid);
     }
 
     pub(super) fn free_off_thread_rids(&mut self) {
-        apply_all_pending_shapes();
-        for rid in off_thread::take_pending_frees() {
+        for rid in std::mem::take(&mut self.pending_frees) {
             self.free_rid_now(rid);
         }
     }
 
-    fn free_rid_now(&mut self, rid: Rid) {
+    pub(super) fn free_rid_now(&mut self, rid: Rid) {
         let physics_data = physics_data();
         let mut space_to_reset = Rid::Invalid;
         if let Some(mut shape) = physics_data.shapes.remove(&rid) {
@@ -2712,8 +2605,6 @@ impl RapierPhysicsServerImpl {
         self.doing_sync = false;
     }
 
-    pub(super) fn finish(&mut self) {}
-
     pub(super) fn is_flushing_queries(&self) -> bool {
         self.flushing_queries
     }
@@ -2726,6 +2617,7 @@ impl RapierPhysicsServerImpl {
     }
 
     pub(super) fn space_step(&mut self, space_rid: &Rid, step: f32) {
+        let _scope = off_thread::enter_scope();
         let physics_data = physics_data();
         if !self.active {
             return;
@@ -2774,7 +2666,6 @@ impl RapierPhysicsServerImpl {
     }
 
     pub(super) fn get_id(&self, rid: Rid) -> u64 {
-        apply_pending_shapes();
         let physics_data = physics_data();
         if let Some(shape) = physics_data.shapes.get(&rid) {
             return shape.get_base().get_id();
@@ -2791,26 +2682,8 @@ impl RapierPhysicsServerImpl {
     }
 }
 
-/// Applies the shape creations and data other threads queued (main thread; see rapier_off_thread.rs), except data for a
-/// shape a body or area already uses, which waits for the step. Call it before looking a shape up by RID.
-pub fn apply_pending_shapes() {
-    off_thread::apply_pending_shapes(false, create_shape_now, set_shape_data_now, shape_in_use);
-}
-
-/// All the queued shape work, data for shapes in use included: at the step, and before the main thread sets a shape's data.
-pub fn apply_all_pending_shapes() {
-    off_thread::apply_pending_shapes(true, create_shape_now, set_shape_data_now, shape_in_use);
-}
-
-fn shape_in_use(rid: Rid) -> bool {
-    physics_data()
-        .shapes
-        .get(&rid)
-        .is_some_and(|shape| !shape.get_base().get_owners().is_empty())
-}
-
 /// Creates a shape (main thread).
-fn create_shape_now(rid: Rid, kind: ShapeKind) {
+pub(super) fn create_shape_now(rid: Rid, kind: ShapeKind) {
     let physics_data = physics_data();
     let id = off_thread::next_id();
     let shapes = &mut physics_data.shapes;

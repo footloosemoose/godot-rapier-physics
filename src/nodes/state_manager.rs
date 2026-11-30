@@ -1,3 +1,4 @@
+use crate::servers::rapier_off_thread::{enter_scope, main_thread_call};
 use std::collections::BTreeMap;
 
 use godot::classes::CollisionObject2D;
@@ -239,6 +240,8 @@ impl StateManager {
     // A cached state has a tag associated with it; this tag can be any variant type.
     // Tags are not unique, but are the only way for a user to associate some custom information with their cached state.
     fn cache_state(&mut self, in_space: Rid, tag: Variant) {
+        main_thread_call!(cache_state, in_space);
+        let _scope = enter_scope();
         if let Some(export_state) = self.fetch_state(in_space) {
             let cached_state = CachedState {
                 state: RawImportState::from_export_state(export_state),
@@ -250,6 +253,8 @@ impl StateManager {
 
     #[func]
     fn load_cached_state(&mut self, in_space: Rid, mut index: i32) -> bool {
+        main_thread_call!(load_cached_state, in_space);
+        let _scope = enter_scope();
         if self.cached_states.is_empty() {
             return false;
         };
@@ -275,6 +280,8 @@ impl StateManager {
     // it outputs a GodotBase64 string. For RustBincode, it exports binary. This is mostly intended for saving states to file,
     // but exporting state to JSON can also be useful for debugging.
     fn export_state(&mut self, in_space: Rid, format: SerializationFormat) -> Variant {
+        main_thread_call!(export_state, in_space);
+        let _scope = enter_scope();
         if let Some(raw_state) = self.fetch_state(in_space) {
             self.serialize_state(raw_state, &format)
         } else {
@@ -310,6 +317,8 @@ impl StateManager {
     #[func]
     // Import any of the allowed variant-type serialized states.
     fn import_state(&mut self, in_space: Rid, load_state: Variant) {
+        main_thread_call!(import_state, in_space);
+        let _scope = enter_scope();
         let loaded_state: RawImportState = match load_state.get_type() {
             VariantType::PACKED_BYTE_ARRAY => {
                 let pba = match load_state.try_to::<PackedByteArray>() {
@@ -600,7 +609,8 @@ impl StateManager {
         RapierPhysicsServer::set_global_id(loaded_state.physics_server_id);
     }
 
-    // Outputs the whole state of our physics server, along with the states of all the physics nodes.
+    // The caller keeps a scope open until these borrowed states have been serialized or copied.
+    // While they are live, queued server work could invalidate references into the physics maps.
     fn fetch_state<'a>(&'a self, in_space: Rid) -> Option<RawExportState<'a>> {
         if let Some(root_node) = &self.root_node {
             let root_nodepath = root_node.get_path().to_string();
@@ -687,10 +697,7 @@ impl StateManager {
             // For the Godot encodings, that means the state is stored in Variants; for bincode, it's just references to the raw state objects.
             // From this point, we need to build either a Godot dictionary (for JSON or GodotBase4 encoding) or a nested Rust Hashmap, for Bincode.
             let physics_server_index: i64 = try_rapier_physics_server()
-                .map(|_| {
-                    crate::servers::rapier_physics_server_impl::apply_pending_shapes();
-                    crate::servers::rapier_off_thread::current_id() as i64
-                })
+                .map(|_| crate::servers::rapier_off_thread::current_id() as i64)
                 .unwrap_or(0);
             let Some(space_state) = self.get_physics_node_state(in_space) else {
                 godot_error!("Failed to export space state for RID {}!", in_space);

@@ -746,6 +746,8 @@ impl RapierSpace {
     }
 
     pub fn flush(&mut self) {
+        // Callbacks may call the server again while this flush holds pointers into physics data.
+        let _scope = crate::servers::rapier_off_thread::enter_scope();
         let _span = crate::servers::rapier_profiler::scope(
             crate::servers::rapier_profiler::Span::FlushQueries,
         );

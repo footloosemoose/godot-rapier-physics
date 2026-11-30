@@ -15,6 +15,7 @@ use crate::types::*;
 #[derive(GodotClass)]
 #[class(base=Node3D,tool)]
 /// The fluid node. Use this node to simulate fluids in 3D.
+/// Construct this node on the main thread. Its constructor creates a Rapier fluid.
 pub struct Fluid3D {
     #[var(no_set)]
     pub(crate) rid: Rid,
