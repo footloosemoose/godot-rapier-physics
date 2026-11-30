@@ -96,7 +96,7 @@ impl IPhysicsDirectSpaceState3DExtension for RapierDirectSpaceState3D {
         results: RawPtr<*mut PhysicsServerExtensionShapeResult>,
         max_results: i32,
     ) -> i32 {
-        main_thread_call!(intersect_shape, shape_rid);
+        main_thread_call!(intersect_shape);
         let physics_data = physics_data();
         unsafe {
             self.inner.intersect_shape(
@@ -127,7 +127,7 @@ impl IPhysicsDirectSpaceState3DExtension for RapierDirectSpaceState3D {
         closest_unsafe: RawPtr<*mut f64>,
         _info: RawPtr<*mut PhysicsServerExtensionShapeRestInfo>,
     ) -> bool {
-        main_thread_call!(cast_motion, shape_rid);
+        main_thread_call!(cast_motion);
         let physics_data = physics_data();
         unsafe {
             self.inner.cast_motion(
@@ -158,7 +158,7 @@ impl IPhysicsDirectSpaceState3DExtension for RapierDirectSpaceState3D {
         max_results: i32,
         result_count: RawPtr<*mut i32>,
     ) -> bool {
-        main_thread_call!(collide_shape, shape_rid);
+        main_thread_call!(collide_shape);
         let physics_data = physics_data();
         unsafe {
             self.inner.collide_shape(
@@ -188,7 +188,7 @@ impl IPhysicsDirectSpaceState3DExtension for RapierDirectSpaceState3D {
         collide_with_areas: bool,
         rest_info: RawPtr<*mut PhysicsServerExtensionShapeRestInfo>,
     ) -> bool {
-        main_thread_call!(rest_info, shape_rid);
+        main_thread_call!(rest_info);
         let physics_data = physics_data();
         unsafe {
             self.inner.rest_info(
@@ -206,7 +206,7 @@ impl IPhysicsDirectSpaceState3DExtension for RapierDirectSpaceState3D {
     }
 
     fn get_closest_point_to_object_volume(&self, object: Rid, point: Vector3) -> Vector3 {
-        main_thread_call!(get_closest_point_to_object_volume, object);
+        main_thread_call!(get_closest_point_to_object_volume);
         let physics_data = physics_data();
         self.inner
             .get_closest_point_to_object_volume(object, point, physics_data)

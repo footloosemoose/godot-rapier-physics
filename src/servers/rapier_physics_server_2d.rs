@@ -78,29 +78,27 @@ impl IPhysicsServer2DExtension for RapierPhysicsServer2D {
     }
 
     fn shape_set_data(&mut self, shape: Rid, data: Variant) {
-        off_thread::drain(&self.implementation);
-        if off_thread::should_queue(&[shape]) {
+        let _call = off_thread::begin_server_call(&self.implementation);
+        if !off_thread::on_main_thread() {
             off_thread::queue_shape_data(shape, &data);
         } else {
+            let data = off_thread::DeferredGodot::variant(data);
             off_thread::mirror_set_data(shape, &data);
             self.implementation
                 .borrow_mut()
-                .shape_set_data_now(shape, data);
+                .shape_set_data_now(shape, &data);
         }
     }
 
     fn shape_set_custom_solver_bias(&mut self, _shape: Rid, _bias: f32) {
-        off_thread::drain(&self.implementation);
+        let _call = off_thread::begin_server_call(&self.implementation);
     }
 
     fn shape_get_type(&self, shape: Rid) -> ShapeType {
         if !off_thread::on_main_thread() {
             return off_thread::mirrored_type(shape);
         }
-        off_thread::drain(&self.implementation);
-        if !off_thread::rid_ready("shape_get_type", &[shape]) {
-            return ShapeType::CUSTOM;
-        }
+        let _call = off_thread::begin_server_call(&self.implementation);
         self.implementation.borrow().shape_get_type(shape)
     }
 
@@ -108,10 +106,7 @@ impl IPhysicsServer2DExtension for RapierPhysicsServer2D {
         if !off_thread::on_main_thread() {
             return off_thread::mirrored_data(shape);
         }
-        off_thread::drain(&self.implementation);
-        if !off_thread::rid_ready("shape_get_data", &[shape]) {
-            return Default::default();
-        }
+        let _call = off_thread::begin_server_call(&self.implementation);
         self.implementation.borrow().shape_get_data(shape)
     }
 
@@ -119,10 +114,7 @@ impl IPhysicsServer2DExtension for RapierPhysicsServer2D {
         if !off_thread::on_main_thread() {
             return 0.0;
         }
-        off_thread::drain(&self.implementation);
-        if !off_thread::rid_ready("shape_get_custom_solver_bias", &[shape]) {
-            return Default::default();
-        }
+        let _call = off_thread::begin_server_call(&self.implementation);
         self.implementation
             .borrow()
             .shape_get_custom_solver_bias(shape)
@@ -140,7 +132,7 @@ impl IPhysicsServer2DExtension for RapierPhysicsServer2D {
         result_max: i32,
         result_count: RawPtr<*mut i32>,
     ) -> bool {
-        server_read!(self, shape_collide, [shape_a, shape_b]);
+        server_read!(self, shape_collide);
         unsafe {
             self.implementation.borrow_mut().shape_collide(
                 shape_a,
@@ -165,20 +157,20 @@ impl IPhysicsServer2DExtension for RapierPhysicsServer2D {
     }
 
     fn space_set_active(&mut self, space_rid: Rid, active: bool) {
-        server_set!(self, [space_rid], space_set_active(space_rid, active));
+        server_set!(self, space_set_active(space_rid, active));
     }
 
     fn space_is_active(&self, space: Rid) -> bool {
-        server_read!(self, space_is_active, [space]);
+        server_read!(self, space_is_active);
         self.implementation.borrow().space_is_active(space)
     }
 
     fn space_set_param(&mut self, space: Rid, param: SpaceParameter, value: f32) {
-        server_set!(self, [space], space_set_param(space, param, value));
+        server_set!(self, space_set_param(space, param, value));
     }
 
     fn space_get_param(&self, space: Rid, param: SpaceParameter) -> f32 {
-        server_read!(self, space_get_param, [space]);
+        server_read!(self, space_get_param);
         self.implementation.borrow().space_get_param(space, param)
     }
 
@@ -186,23 +178,23 @@ impl IPhysicsServer2DExtension for RapierPhysicsServer2D {
         &mut self,
         space: Rid,
     ) -> Option<Gd<classes::PhysicsDirectSpaceState2D>> {
-        server_read!(self, space_get_direct_state, [space]);
+        server_read!(self, space_get_direct_state);
         self.implementation
             .borrow_mut()
             .space_get_direct_state(space)
     }
 
     fn space_set_debug_contacts(&mut self, space: Rid, max_contacts: i32) {
-        server_set!(self, [space], space_set_debug_contacts(space, max_contacts));
+        server_set!(self, space_set_debug_contacts(space, max_contacts));
     }
 
     fn space_get_contacts(&self, space: Rid) -> PackedVectorArray {
-        server_read!(self, space_get_contacts, [space]);
+        server_read!(self, space_get_contacts);
         self.implementation.borrow().space_get_contacts(space)
     }
 
     fn space_get_contact_count(&self, space: Rid) -> i32 {
-        server_read!(self, space_get_contact_count, [space]);
+        server_read!(self, space_get_contact_count);
         self.implementation.borrow().space_get_contact_count(space)
     }
 
@@ -215,139 +207,127 @@ impl IPhysicsServer2DExtension for RapierPhysicsServer2D {
     }
 
     fn area_set_space(&mut self, area: Rid, space: Rid) {
-        server_set!(self, [area, space], area_set_space(area, space));
+        server_set!(self, area_set_space(area, space));
     }
 
     fn area_get_space(&self, area: Rid) -> Rid {
-        server_read!(self, area_get_space, [area], Rid::Invalid);
+        server_read!(self, area_get_space, Rid::Invalid);
         self.implementation.borrow().area_get_space(area)
     }
 
     fn area_add_shape(&mut self, area: Rid, shape: Rid, transform: Transform, disabled: bool) {
-        server_set!(
-            self,
-            [area, shape],
-            area_add_shape(area, shape, transform, disabled)
-        );
+        server_set!(self, area_add_shape(area, shape, transform, disabled));
     }
 
     fn area_set_shape(&mut self, area: Rid, shape_idx: i32, shape: Rid) {
-        server_set!(self, [area, shape], area_set_shape(area, shape_idx, shape));
+        server_set!(self, area_set_shape(area, shape_idx, shape));
     }
 
     fn area_set_shape_transform(&mut self, area: Rid, shape_idx: i32, transform: Transform) {
-        server_set!(
-            self,
-            [area],
-            area_set_shape_transform(area, shape_idx, transform)
-        );
+        server_set!(self, area_set_shape_transform(area, shape_idx, transform));
     }
 
     fn area_set_shape_disabled(&mut self, area: Rid, shape_idx: i32, disabled: bool) {
-        server_set!(
-            self,
-            [area],
-            area_set_shape_disabled(area, shape_idx, disabled)
-        );
+        server_set!(self, area_set_shape_disabled(area, shape_idx, disabled));
     }
 
     fn area_get_shape_count(&self, area: Rid) -> i32 {
-        server_read!(self, area_get_shape_count, [area]);
+        server_read!(self, area_get_shape_count);
         self.implementation.borrow().area_get_shape_count(area)
     }
 
     fn area_get_shape(&self, area: Rid, shape_idx: i32) -> Rid {
-        server_read!(self, area_get_shape, [area], Rid::Invalid);
+        server_read!(self, area_get_shape, Rid::Invalid);
         self.implementation.borrow().area_get_shape(area, shape_idx)
     }
 
     fn area_get_shape_transform(&self, area: Rid, shape_idx: i32) -> Transform {
-        server_read!(self, area_get_shape_transform, [area]);
+        server_read!(self, area_get_shape_transform);
         self.implementation
             .borrow()
             .area_get_shape_transform(area, shape_idx)
     }
 
     fn area_remove_shape(&mut self, area: Rid, shape_idx: i32) {
-        server_set!(self, [area], area_remove_shape(area, shape_idx));
+        server_set!(self, area_remove_shape(area, shape_idx));
     }
 
     fn area_clear_shapes(&mut self, area: Rid) {
-        server_set!(self, [area], area_clear_shapes(area));
+        server_set!(self, area_clear_shapes(area));
     }
 
     fn area_attach_object_instance_id(&mut self, area: Rid, id: u64) {
-        server_set!(self, [area], area_attach_object_instance_id(area, id));
+        server_set!(self, area_attach_object_instance_id(area, id));
     }
 
     fn area_get_object_instance_id(&self, area: Rid) -> u64 {
-        server_read!(self, area_get_object_instance_id, [area]);
+        server_read!(self, area_get_object_instance_id);
         self.implementation
             .borrow()
             .area_get_object_instance_id(area)
     }
 
     fn area_attach_canvas_instance_id(&mut self, area: Rid, id: u64) {
-        server_set!(self, [area], area_attach_canvas_instance_id(area, id));
+        server_set!(self, area_attach_canvas_instance_id(area, id));
     }
 
     fn area_get_canvas_instance_id(&self, area: Rid) -> u64 {
-        server_read!(self, area_get_canvas_instance_id, [area]);
+        server_read!(self, area_get_canvas_instance_id);
         self.implementation
             .borrow()
             .area_get_canvas_instance_id(area)
     }
 
     fn area_set_param(&mut self, area: Rid, param: AreaParameter, value: Variant) {
-        server_set!(self, [area], area_set_param(area, param, value); value);
+        server_set!(self, area_set_param(area, param, value); value);
     }
 
     fn area_set_transform(&mut self, area: Rid, transform: Transform) {
-        server_set!(self, [area], area_set_transform(area, transform));
+        server_set!(self, area_set_transform(area, transform));
     }
 
     fn area_get_param(&self, area: Rid, param: AreaParameter) -> Variant {
-        server_read!(self, area_get_param, [area]);
+        server_read!(self, area_get_param);
         self.implementation.borrow().area_get_param(area, param)
     }
 
     fn area_get_transform(&self, area: Rid) -> Transform {
-        server_read!(self, area_get_transform, [area]);
+        server_read!(self, area_get_transform);
         self.implementation.borrow().area_get_transform(area)
     }
 
     fn area_set_collision_layer(&mut self, area: Rid, layer: u32) {
-        server_set!(self, [area], area_set_collision_layer(area, layer));
+        server_set!(self, area_set_collision_layer(area, layer));
     }
 
     fn area_get_collision_layer(&self, area: Rid) -> u32 {
-        server_read!(self, area_get_collision_layer, [area]);
+        server_read!(self, area_get_collision_layer);
         self.implementation.borrow().area_get_collision_layer(area)
     }
 
     fn area_set_collision_mask(&mut self, area: Rid, mask: u32) {
-        server_set!(self, [area], area_set_collision_mask(area, mask));
+        server_set!(self, area_set_collision_mask(area, mask));
     }
 
     fn area_get_collision_mask(&self, area: Rid) -> u32 {
-        server_read!(self, area_get_collision_mask, [area]);
+        server_read!(self, area_get_collision_mask);
         self.implementation.borrow().area_get_collision_mask(area)
     }
 
     fn area_set_monitorable(&mut self, area: Rid, monitorable: bool) {
-        server_set!(self, [area], area_set_monitorable(area, monitorable));
+        server_set!(self, area_set_monitorable(area, monitorable));
     }
 
     fn area_set_pickable(&mut self, area: Rid, pickable: bool) {
-        server_set!(self, [area], area_set_pickable(area, pickable));
+        server_set!(self, area_set_pickable(area, pickable));
     }
 
     fn area_set_monitor_callback(&mut self, area: Rid, callback: Callable) {
-        server_set!(self, [area], area_set_monitor_callback(area, callback); callback);
+        server_set!(self, area_set_monitor_callback(area, callback); callback);
     }
 
     fn area_set_area_monitor_callback(&mut self, area: Rid, callback: Callable) {
-        server_set!(self, [area], area_set_area_monitor_callback(area, callback); callback);
+        server_set!(self, area_set_area_monitor_callback(area, callback); callback);
     }
 
     fn body_create(&mut self) -> Rid {
@@ -359,66 +339,54 @@ impl IPhysicsServer2DExtension for RapierPhysicsServer2D {
     }
 
     fn body_set_space(&mut self, body: Rid, space: Rid) {
-        server_set!(self, [body, space], body_set_space(body, space));
+        server_set!(self, body_set_space(body, space));
     }
 
     fn body_get_space(&self, body: Rid) -> Rid {
-        server_read!(self, body_get_space, [body], Rid::Invalid);
+        server_read!(self, body_get_space, Rid::Invalid);
         self.implementation.borrow().body_get_space(body)
     }
 
     fn body_set_mode(&mut self, body: Rid, mode: BodyMode) {
-        server_set!(self, [body], body_set_mode(body, mode));
+        server_set!(self, body_set_mode(body, mode));
     }
 
     fn body_get_mode(&self, body: Rid) -> BodyMode {
-        server_read!(self, body_get_mode, [body], BodyMode::STATIC);
+        server_read!(self, body_get_mode, BodyMode::STATIC);
         self.implementation.borrow().body_get_mode(body)
     }
 
     fn body_add_shape(&mut self, body: Rid, shape: Rid, transform: Transform, disabled: bool) {
-        server_set!(
-            self,
-            [body, shape],
-            body_add_shape(body, shape, transform, disabled)
-        );
+        server_set!(self, body_add_shape(body, shape, transform, disabled));
     }
 
     fn body_set_shape(&mut self, body: Rid, shape_idx: i32, shape: Rid) {
-        server_set!(self, [body, shape], body_set_shape(body, shape_idx, shape));
+        server_set!(self, body_set_shape(body, shape_idx, shape));
     }
 
     fn body_set_shape_transform(&mut self, body: Rid, shape_idx: i32, transform: Transform) {
-        server_set!(
-            self,
-            [body],
-            body_set_shape_transform(body, shape_idx, transform)
-        );
+        server_set!(self, body_set_shape_transform(body, shape_idx, transform));
     }
 
     fn body_get_shape_count(&self, body: Rid) -> i32 {
-        server_read!(self, body_get_shape_count, [body]);
+        server_read!(self, body_get_shape_count);
         self.implementation.borrow().body_get_shape_count(body)
     }
 
     fn body_get_shape(&self, body: Rid, shape_idx: i32) -> Rid {
-        server_read!(self, body_get_shape, [body], Rid::Invalid);
+        server_read!(self, body_get_shape, Rid::Invalid);
         self.implementation.borrow().body_get_shape(body, shape_idx)
     }
 
     fn body_get_shape_transform(&self, body: Rid, shape_idx: i32) -> Transform {
-        server_read!(self, body_get_shape_transform, [body]);
+        server_read!(self, body_get_shape_transform);
         self.implementation
             .borrow()
             .body_get_shape_transform(body, shape_idx)
     }
 
     fn body_set_shape_disabled(&mut self, body: Rid, shape_idx: i32, disabled: bool) {
-        server_set!(
-            self,
-            [body],
-            body_set_shape_disabled(body, shape_idx, disabled)
-        );
+        server_set!(self, body_set_shape_disabled(body, shape_idx, disabled));
     }
 
     #[cfg(any(feature = "api-4-7", feature = "api-custom"))]
@@ -432,7 +400,6 @@ impl IPhysicsServer2DExtension for RapierPhysicsServer2D {
     ) {
         server_set!(
             self,
-            [body],
             body_set_shape_as_one_way_collision(body, shape_idx, enable, margin, direction)
         );
     }
@@ -448,36 +415,35 @@ impl IPhysicsServer2DExtension for RapierPhysicsServer2D {
         let direction = Vector2::DOWN;
         server_set!(
             self,
-            [body],
             body_set_shape_as_one_way_collision(body, shape_idx, enable, margin, direction)
         );
     }
 
     fn body_remove_shape(&mut self, body: Rid, shape_idx: i32) {
-        server_set!(self, [body], body_remove_shape(body, shape_idx));
+        server_set!(self, body_remove_shape(body, shape_idx));
     }
 
     fn body_clear_shapes(&mut self, body: Rid) {
-        server_set!(self, [body], body_clear_shapes(body));
+        server_set!(self, body_clear_shapes(body));
     }
 
     fn body_attach_object_instance_id(&mut self, body: Rid, id: u64) {
-        server_set!(self, [body], body_attach_object_instance_id(body, id));
+        server_set!(self, body_attach_object_instance_id(body, id));
     }
 
     fn body_get_object_instance_id(&self, body: Rid) -> u64 {
-        server_read!(self, body_get_object_instance_id, [body]);
+        server_read!(self, body_get_object_instance_id);
         self.implementation
             .borrow()
             .body_get_object_instance_id(body)
     }
 
     fn body_attach_canvas_instance_id(&mut self, body: Rid, id: u64) {
-        server_set!(self, [body], body_attach_canvas_instance_id(body, id));
+        server_set!(self, body_attach_canvas_instance_id(body, id));
     }
 
     fn body_get_canvas_instance_id(&self, body: Rid) -> u64 {
-        server_read!(self, body_get_canvas_instance_id, [body]);
+        server_read!(self, body_get_canvas_instance_id);
         self.implementation
             .borrow()
             .body_get_canvas_instance_id(body)
@@ -486,7 +452,6 @@ impl IPhysicsServer2DExtension for RapierPhysicsServer2D {
     fn body_set_continuous_collision_detection_mode(&mut self, body: Rid, mode: CcdMode) {
         server_set!(
             self,
-            [body],
             body_set_continuous_collision_detection_mode(body, mode)
         );
     }
@@ -495,7 +460,6 @@ impl IPhysicsServer2DExtension for RapierPhysicsServer2D {
         server_read!(
             self,
             body_get_continuous_collision_detection_mode,
-            [body],
             CcdMode::DISABLED
         );
         self.implementation
@@ -504,143 +468,135 @@ impl IPhysicsServer2DExtension for RapierPhysicsServer2D {
     }
 
     fn body_set_collision_layer(&mut self, body: Rid, layer: u32) {
-        server_set!(self, [body], body_set_collision_layer(body, layer));
+        server_set!(self, body_set_collision_layer(body, layer));
     }
 
     fn body_get_collision_layer(&self, body: Rid) -> u32 {
-        server_read!(self, body_get_collision_layer, [body]);
+        server_read!(self, body_get_collision_layer);
         self.implementation.borrow().body_get_collision_layer(body)
     }
 
     fn body_set_collision_mask(&mut self, body: Rid, mask: u32) {
-        server_set!(self, [body], body_set_collision_mask(body, mask));
+        server_set!(self, body_set_collision_mask(body, mask));
     }
 
     fn body_get_collision_mask(&self, body: Rid) -> u32 {
-        server_read!(self, body_get_collision_mask, [body]);
+        server_read!(self, body_get_collision_mask);
         self.implementation.borrow().body_get_collision_mask(body)
     }
 
     fn body_set_collision_priority(&mut self, body: Rid, priority: f32) {
-        server_set!(self, [body], body_set_collision_priority(body, priority));
+        server_set!(self, body_set_collision_priority(body, priority));
     }
 
     fn body_get_collision_priority(&self, body: Rid) -> f32 {
-        server_read!(self, body_get_collision_priority, [body]);
+        server_read!(self, body_get_collision_priority);
         self.implementation
             .borrow()
             .body_get_collision_priority(body)
     }
 
     fn body_set_param(&mut self, body: Rid, param: BodyParameter, value: Variant) {
-        server_set!(self, [body], body_set_param(body, param, value); value);
+        server_set!(self, body_set_param(body, param, value); value);
     }
 
     fn body_get_param(&self, body: Rid, param: BodyParameter) -> Variant {
-        server_read!(self, body_get_param, [body]);
+        server_read!(self, body_get_param);
         self.implementation.borrow().body_get_param(body, param)
     }
 
     fn body_reset_mass_properties(&mut self, body: Rid) {
-        server_set!(self, [body], body_reset_mass_properties(body));
+        server_set!(self, body_reset_mass_properties(body));
     }
 
     fn body_set_state(&mut self, body: Rid, state: BodyState, value: Variant) {
-        server_set!(self, [body], body_set_state(body, state, value); value);
+        server_set!(self, body_set_state(body, state, value); value);
     }
 
     fn body_get_state(&self, body: Rid, state: BodyState) -> Variant {
-        server_read!(self, body_get_state, [body]);
+        server_read!(self, body_get_state);
         self.implementation.borrow().body_get_state(body, state)
     }
 
     fn body_apply_central_impulse(&mut self, body: Rid, impulse: Vector) {
-        server_set!(self, [body], body_apply_central_impulse(body, impulse));
+        server_set!(self, body_apply_central_impulse(body, impulse));
     }
 
     fn body_apply_torque_impulse(&mut self, body: Rid, impulse: f32) {
-        server_set!(self, [body], body_apply_torque_impulse(body, impulse));
+        server_set!(self, body_apply_torque_impulse(body, impulse));
     }
 
     fn body_apply_impulse(&mut self, body: Rid, impulse: Vector, position: Vector) {
-        server_set!(self, [body], body_apply_impulse(body, impulse, position));
+        server_set!(self, body_apply_impulse(body, impulse, position));
     }
 
     fn body_apply_central_force(&mut self, body: Rid, force: Vector) {
-        server_set!(self, [body], body_apply_central_force(body, force));
+        server_set!(self, body_apply_central_force(body, force));
     }
 
     fn body_apply_force(&mut self, body: Rid, force: Vector, position: Vector) {
-        server_set!(self, [body], body_apply_force(body, force, position));
+        server_set!(self, body_apply_force(body, force, position));
     }
 
     fn body_apply_torque(&mut self, body: Rid, torque: Angle) {
-        server_set!(self, [body], body_apply_torque(body, torque));
+        server_set!(self, body_apply_torque(body, torque));
     }
 
     fn body_add_constant_central_force(&mut self, body: Rid, force: Vector) {
-        server_set!(self, [body], body_add_constant_central_force(body, force));
+        server_set!(self, body_add_constant_central_force(body, force));
     }
 
     fn body_add_constant_force(&mut self, body: Rid, force: Vector, position: Vector) {
-        server_set!(self, [body], body_add_constant_force(body, force, position));
+        server_set!(self, body_add_constant_force(body, force, position));
     }
 
     fn body_add_constant_torque(&mut self, body: Rid, torque: Angle) {
-        server_set!(self, [body], body_add_constant_torque(body, torque));
+        server_set!(self, body_add_constant_torque(body, torque));
     }
 
     fn body_set_constant_force(&mut self, body: Rid, force: Vector) {
-        server_set!(self, [body], body_set_constant_force(body, force));
+        server_set!(self, body_set_constant_force(body, force));
     }
 
     fn body_get_constant_force(&self, body: Rid) -> Vector {
-        server_read!(self, body_get_constant_force, [body]);
+        server_read!(self, body_get_constant_force);
         self.implementation.borrow().body_get_constant_force(body)
     }
 
     fn body_set_constant_torque(&mut self, body: Rid, torque: Angle) {
-        server_set!(self, [body], body_set_constant_torque(body, torque));
+        server_set!(self, body_set_constant_torque(body, torque));
     }
 
     fn body_get_constant_torque(&self, body: Rid) -> f32 {
-        server_read!(self, body_get_constant_torque, [body]);
+        server_read!(self, body_get_constant_torque);
         self.implementation.borrow().body_get_constant_torque(body)
     }
 
     fn body_set_axis_velocity(&mut self, body: Rid, axis_velocity: Vector) {
-        server_set!(self, [body], body_set_axis_velocity(body, axis_velocity));
+        server_set!(self, body_set_axis_velocity(body, axis_velocity));
     }
 
     fn body_add_collision_exception(&mut self, body: Rid, excepted_body: Rid) {
-        server_set!(
-            self,
-            [body, excepted_body],
-            body_add_collision_exception(body, excepted_body)
-        );
+        server_set!(self, body_add_collision_exception(body, excepted_body));
     }
 
     fn body_remove_collision_exception(&mut self, body: Rid, excepted_body: Rid) {
-        server_set!(
-            self,
-            [body, excepted_body],
-            body_remove_collision_exception(body, excepted_body)
-        );
+        server_set!(self, body_remove_collision_exception(body, excepted_body));
     }
 
     fn body_get_collision_exceptions(&self, body: Rid) -> Array<Rid> {
-        server_read!(self, body_get_collision_exceptions, [body]);
+        server_read!(self, body_get_collision_exceptions);
         self.implementation
             .borrow()
             .body_get_collision_exceptions(body)
     }
 
     fn body_set_max_contacts_reported(&mut self, body: Rid, amount: i32) {
-        server_set!(self, [body], body_set_max_contacts_reported(body, amount));
+        server_set!(self, body_set_max_contacts_reported(body, amount));
     }
 
     fn body_get_max_contacts_reported(&self, body: Rid) -> i32 {
-        server_read!(self, body_get_max_contacts_reported, [body]);
+        server_read!(self, body_get_max_contacts_reported);
         self.implementation
             .borrow()
             .body_get_max_contacts_reported(body)
@@ -649,31 +605,30 @@ impl IPhysicsServer2DExtension for RapierPhysicsServer2D {
     fn body_set_contacts_reported_depth_threshold(&mut self, body: Rid, threshold: f32) {
         server_set!(
             self,
-            [body],
             body_set_contacts_reported_depth_threshold(body, threshold)
         );
     }
 
     fn body_get_contacts_reported_depth_threshold(&self, body: Rid) -> f32 {
-        server_read!(self, body_get_contacts_reported_depth_threshold, [body]);
+        server_read!(self, body_get_contacts_reported_depth_threshold);
         self.implementation
             .borrow()
             .body_get_contacts_reported_depth_threshold(body)
     }
 
     fn body_set_omit_force_integration(&mut self, body: Rid, enable: bool) {
-        server_set!(self, [body], body_set_omit_force_integration(body, enable));
+        server_set!(self, body_set_omit_force_integration(body, enable));
     }
 
     fn body_is_omitting_force_integration(&self, body: Rid) -> bool {
-        server_read!(self, body_is_omitting_force_integration, [body]);
+        server_read!(self, body_is_omitting_force_integration);
         self.implementation
             .borrow()
             .body_is_omitting_force_integration(body)
     }
 
     fn body_set_state_sync_callback(&mut self, body: Rid, callable: Callable) {
-        server_set!(self, [body], body_set_state_sync_callback(body, callable); callable);
+        server_set!(self, body_set_state_sync_callback(body, callable); callable);
     }
 
     fn body_set_force_integration_callback(
@@ -682,7 +637,7 @@ impl IPhysicsServer2DExtension for RapierPhysicsServer2D {
         callable: Callable,
         userdata: Variant,
     ) {
-        server_set!(self, [body], body_set_force_integration_callback(body, callable, userdata); callable, userdata);
+        server_set!(self, body_set_force_integration_callback(body, callable, userdata); callable, userdata);
     }
 
     unsafe fn body_collide_shape_rawptr(
@@ -696,7 +651,7 @@ impl IPhysicsServer2DExtension for RapierPhysicsServer2D {
         result_max: i32,
         result_count: RawPtr<*mut i32>,
     ) -> bool {
-        server_read!(self, body_collide_shape, [body, shape]);
+        server_read!(self, body_collide_shape);
         unsafe {
             self.implementation.borrow_mut().body_collide_shape(
                 body,
@@ -712,11 +667,11 @@ impl IPhysicsServer2DExtension for RapierPhysicsServer2D {
     }
 
     fn body_set_pickable(&mut self, body: Rid, pickable: bool) {
-        server_set!(self, [body], body_set_pickable(body, pickable));
+        server_set!(self, body_set_pickable(body, pickable));
     }
 
     fn body_get_direct_state(&mut self, body: Rid) -> Option<Gd<PhysicsDirectBodyState>> {
-        server_read!(self, body_get_direct_state, [body]);
+        server_read!(self, body_get_direct_state);
         self.implementation.borrow_mut().body_get_direct_state(body)
     }
 
@@ -730,7 +685,7 @@ impl IPhysicsServer2DExtension for RapierPhysicsServer2D {
         recovery_as_collision: bool,
         result: RawPtr<*mut PhysicsServer2DExtensionMotionResult>,
     ) -> bool {
-        server_read!(self, body_test_motion, [body]);
+        server_read!(self, body_test_motion);
         unsafe {
             self.implementation.borrow().body_test_motion(
                 body,
@@ -754,39 +709,34 @@ impl IPhysicsServer2DExtension for RapierPhysicsServer2D {
     }
 
     fn joint_clear(&mut self, rid: Rid) {
-        server_set!(self, [rid], joint_clear(rid));
+        server_set!(self, joint_clear(rid));
     }
 
     fn joint_set_param(&mut self, joint: Rid, param: JointParam, value: f32) {
-        server_set!(self, [joint], joint_set_param(joint, param, value));
+        server_set!(self, joint_set_param(joint, param, value));
     }
 
     fn joint_get_param(&self, joint: Rid, param: JointParam) -> f32 {
-        server_read!(self, joint_get_param, [joint]);
+        server_read!(self, joint_get_param);
         self.implementation.borrow().joint_get_param(joint, param)
     }
 
     fn joint_disable_collisions_between_bodies(&mut self, joint: Rid, disable: bool) {
         server_set!(
             self,
-            [joint],
             joint_disable_collisions_between_bodies(joint, disable)
         );
     }
 
     fn joint_is_disabled_collisions_between_bodies(&self, joint: Rid) -> bool {
-        server_read!(self, joint_is_disabled_collisions_between_bodies, [joint]);
+        server_read!(self, joint_is_disabled_collisions_between_bodies);
         self.implementation
             .borrow()
             .joint_is_disabled_collisions_between_bodies(joint)
     }
 
     fn joint_make_pin(&mut self, rid: Rid, anchor: Vector, body_a: Rid, body_b: Rid) {
-        server_set!(
-            self,
-            [rid, body_a, body_b],
-            joint_make_pin(rid, anchor, body_a, body_b)
-        );
+        server_set!(self, joint_make_pin(rid, anchor, body_a, body_b));
     }
 
     fn joint_make_groove(
@@ -800,7 +750,6 @@ impl IPhysicsServer2DExtension for RapierPhysicsServer2D {
     ) {
         server_set!(
             self,
-            [rid, body_a, body_b],
             joint_make_groove(rid, a_groove1, a_groove2, b_anchor, body_a, body_b)
         );
     }
@@ -815,57 +764,50 @@ impl IPhysicsServer2DExtension for RapierPhysicsServer2D {
     ) {
         server_set!(
             self,
-            [rid, body_a, body_b],
             joint_make_damped_spring(rid, anchor_a, anchor_b, body_a, body_b)
         );
     }
 
     fn pin_joint_set_flag(&mut self, joint: Rid, flag: PinJointFlag, enabled: bool) {
-        server_set!(self, [joint], pin_joint_set_flag(joint, flag, enabled));
+        server_set!(self, pin_joint_set_flag(joint, flag, enabled));
     }
 
     fn pin_joint_get_flag(&self, joint: Rid, flag: PinJointFlag) -> bool {
-        server_read!(self, pin_joint_get_flag, [joint]);
+        server_read!(self, pin_joint_get_flag);
         self.implementation.borrow().pin_joint_get_flag(joint, flag)
     }
 
     fn pin_joint_set_param(&mut self, joint: Rid, param: PinJointParam, value: f32) {
-        server_set!(self, [joint], pin_joint_set_param(joint, param, value));
+        server_set!(self, pin_joint_set_param(joint, param, value));
     }
 
     fn pin_joint_get_param(&self, joint: Rid, param: PinJointParam) -> f32 {
-        server_read!(self, pin_joint_get_param, [joint]);
+        server_read!(self, pin_joint_get_param);
         self.implementation
             .borrow()
             .pin_joint_get_param(joint, param)
     }
 
     fn damped_spring_joint_set_param(&mut self, joint: Rid, param: DampedSpringParam, value: f32) {
-        server_set!(
-            self,
-            [joint],
-            damped_spring_joint_set_param(joint, param, value)
-        );
+        server_set!(self, damped_spring_joint_set_param(joint, param, value));
     }
 
     fn damped_spring_joint_get_param(&self, joint: Rid, param: DampedSpringParam) -> f32 {
-        server_read!(self, damped_spring_joint_get_param, [joint]);
+        server_read!(self, damped_spring_joint_get_param);
         self.implementation
             .borrow()
             .damped_spring_joint_get_param(joint, param)
     }
 
     fn joint_get_type(&self, joint: Rid) -> JointType {
-        server_read!(self, joint_get_type, [joint], JointType::PIN);
+        server_read!(self, joint_get_type, JointType::PIN);
         self.implementation.borrow().joint_get_type(joint)
     }
 
     fn free_rid(&mut self, rid: Rid) {
-        off_thread::drain(&self.implementation);
-        if off_thread::should_queue(&[rid]) {
-            off_thread::enqueue(&[rid], move || {
-                Box::new(move |server| server.defer_free(rid))
-            });
+        let _call = off_thread::begin_server_call(&self.implementation);
+        if !off_thread::on_main_thread() {
+            off_thread::enqueue(move || Box::new(move |server| server.defer_free(rid)));
         } else {
             self.implementation.borrow_mut().free_rid_now(rid);
         }
@@ -875,7 +817,7 @@ impl IPhysicsServer2DExtension for RapierPhysicsServer2D {
         if !off_thread::require_main("set_active") {
             return;
         }
-        off_thread::drain(&self.implementation);
+        let _call = off_thread::begin_server_call(&self.implementation);
         self.implementation.borrow_mut().set_active(active);
     }
 
@@ -883,7 +825,7 @@ impl IPhysicsServer2DExtension for RapierPhysicsServer2D {
         if !off_thread::require_main("init_ext") {
             return;
         }
-        off_thread::drain(&self.implementation);
+        let _call = off_thread::begin_server_call(&self.implementation);
         off_thread::open_queue();
         self.implementation.borrow_mut().init_ext();
     }
@@ -892,8 +834,7 @@ impl IPhysicsServer2DExtension for RapierPhysicsServer2D {
         if !off_thread::require_main("step") {
             return;
         }
-        off_thread::drain(&self.implementation);
-        let _scope = off_thread::enter_scope();
+        let _call = off_thread::begin_server_call(&self.implementation);
         self.implementation.borrow_mut().step(step);
     }
 
@@ -901,7 +842,7 @@ impl IPhysicsServer2DExtension for RapierPhysicsServer2D {
         if !off_thread::require_main("sync") {
             return;
         }
-        off_thread::drain(&self.implementation);
+        let _call = off_thread::begin_server_call(&self.implementation);
         self.implementation.borrow_mut().sync();
     }
 
@@ -909,11 +850,11 @@ impl IPhysicsServer2DExtension for RapierPhysicsServer2D {
         if !off_thread::require_main("flush_queries") {
             return;
         }
-        off_thread::drain(&self.implementation);
-        let _scope = off_thread::enter_scope();
+        let _call = off_thread::begin_server_call(&self.implementation);
         {
             let mut implementation = self.implementation.borrow_mut();
-            if !implementation.active || !implementation.stepped {
+            if !implementation.active || !implementation.stepped || off_thread::flushing_callbacks()
+            {
                 return;
             }
             implementation.flushing_queries = true;
@@ -931,7 +872,7 @@ impl IPhysicsServer2DExtension for RapierPhysicsServer2D {
         if !off_thread::require_main("end_sync") {
             return;
         }
-        off_thread::drain(&self.implementation);
+        let _call = off_thread::begin_server_call(&self.implementation);
         self.implementation.borrow_mut().end_sync();
     }
 
@@ -940,15 +881,20 @@ impl IPhysicsServer2DExtension for RapierPhysicsServer2D {
             return;
         }
         off_thread::close_queue();
-        off_thread::drain(&self.implementation);
+        off_thread::close_releases();
+        let _call = off_thread::begin_server_call(&self.implementation);
         self.implementation.borrow_mut().free_off_thread_rids();
+        off_thread::release_owned_values();
+        let guard = self.base_mut();
+        off_thread::release_pending();
+        drop(guard);
     }
 
     fn is_flushing_queries(&self) -> bool {
         if !off_thread::require_main("is_flushing_queries") {
             return Default::default();
         }
-        off_thread::drain(&self.implementation);
+        let _call = off_thread::begin_server_call(&self.implementation);
         self.implementation.borrow().is_flushing_queries()
     }
 
@@ -956,7 +902,7 @@ impl IPhysicsServer2DExtension for RapierPhysicsServer2D {
         if !off_thread::require_main("get_process_info") {
             return Default::default();
         }
-        off_thread::drain(&self.implementation);
+        let _call = off_thread::begin_server_call(&self.implementation);
         self.implementation
             .borrow_mut()
             .get_process_info(process_info)

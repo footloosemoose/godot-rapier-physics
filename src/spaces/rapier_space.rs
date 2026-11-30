@@ -1,9 +1,13 @@
 use std::collections::BTreeSet;
+use std::rc::Rc;
+
+use crate::servers::rapier_off_thread::{
+    DeferredGodot, Flush, defer_release, enter_call, releases_closing,
+};
 
 use bodies::rapier_area::RapierArea;
 use bodies::rapier_body::RapierBody;
 use bodies::rapier_collision_object_base::CollisionObjectType;
-use godot::classes::ProjectSettings;
 #[cfg(feature = "dim2")]
 use godot::classes::physics_server_2d::*;
 #[cfg(feature = "dim3")]
@@ -44,48 +48,48 @@ enum PendingQueryCallback {
     BodyStateSync {
         rid: Rid,
     },
-    Callv {
-        callable: Callable,
+    ForceIntegration {
+        callable: Rc<DeferredGodot<Callable>>,
+        args: Rc<DeferredGodot<VarArray>>,
+    },
+    StateSyncWithArgs {
+        callable: Rc<DeferredGodot<Callable>>,
         args: VarArray,
     },
     Call {
-        callable: Callable,
+        callable: Rc<DeferredGodot<Callable>>,
         args: Vec<Variant>,
     },
 }
 
 impl PendingQueryCallback {
     fn call(self) {
-        match self {
+        let result = match self {
             Self::BodyStateSync { rid } => {
-                let Some(body) = physics_data()
+                let Some((callable, arg)) = physics_data()
                     .collision_objects
                     .get(&rid)
                     .and_then(|object| object.get_body())
+                    .and_then(|body| {
+                        Some((
+                            body.get_state_sync_callback()?.clone(),
+                            body.get_direct_state_variant(),
+                        ))
+                    })
                 else {
                     return;
                 };
-                let Some(callable) = body.get_state_sync_callback() else {
-                    return;
-                };
-                // SAFETY: borrowed rather than cloned, so a callback that frees this body
-                // leaves these dangling. Godot's own server defers body removal for this.
-                let callable: *const Callable = callable;
-                let arg: *const Variant = body.get_direct_state_variant();
                 let _span = crate::servers::rapier_profiler::scope(
                     crate::servers::rapier_profiler::Span::FlushCall,
                 );
-                unsafe {
-                    (*callable).call(std::slice::from_ref(&*arg));
-                }
+                callable.call(std::slice::from_ref(arg.as_ref()))
             }
-            Self::Callv { callable, args } => {
-                callable.callv(&args);
-            }
-            Self::Call { callable, args } => {
-                callable.call(args.as_slice());
-            }
-        }
+            Self::ForceIntegration { callable, args } => callable.callv(&**args),
+            Self::StateSyncWithArgs { callable, args } => callable.callv(&args),
+            Self::Call { callable, args } => callable.call(args.as_slice()),
+        };
+        // A script can return the last reference to an object even from a void callback.
+        drop(DeferredGodot::variant(result));
     }
 }
 
@@ -181,13 +185,10 @@ impl RapierSpace {
     ) {
         let mut direct_access = RapierDirectSpaceState::new_alloc();
         direct_access.bind_mut().set_space(rid);
-        let project_settings = ProjectSettings::singleton();
-        let default_gravity_dir: Vector = project_settings
-            .get_setting_with_override(DEFAULT_GRAVITY_VECTOR)
+        let default_gravity_dir: Vector = RapierProjectSettings::read(DEFAULT_GRAVITY_VECTOR)
             .try_to()
             .unwrap_or_default();
-        let default_gravity_value =
-            variant_to_float(&project_settings.get_setting_with_override(DEFAULT_GRAVITY));
+        let default_gravity_value = variant_to_float(&RapierProjectSettings::read(DEFAULT_GRAVITY));
         let space = Self {
             direct_access: Some(direct_access.upcast()),
             contact_max_allowed_penetration: 0.0,
@@ -244,12 +245,12 @@ impl RapierSpace {
         {
             body.create_direct_state();
             fi_callback = body.get_force_integration_callable().cloned();
-            fi_array = Some(body.get_force_integration_array().clone());
+            fi_array = body.get_force_integration_array().cloned();
         }
         if let Some(fi_callback) = fi_callback
             && let Some(fi_array) = fi_array
         {
-            return Some(PendingQueryCallback::Callv {
+            return Some(PendingQueryCallback::ForceIntegration {
                 callable: fi_callback,
                 args: fi_array,
             });
@@ -275,12 +276,12 @@ impl RapierSpace {
             state_sync_callback = body.get_state_sync_callback().cloned();
             fi_callback = body.get_force_integration_callable().cloned();
             direct_state_array = Some(body.get_direct_state_array().clone());
-            fi_array = Some(body.get_force_integration_array().clone());
+            fi_array = body.get_force_integration_array().cloned();
         }
         if let Some(fi_callback) = fi_callback
             && let Some(fi_array) = fi_array
         {
-            callbacks.push(PendingQueryCallback::Callv {
+            callbacks.push(PendingQueryCallback::ForceIntegration {
                 callable: fi_callback,
                 args: fi_array,
             });
@@ -288,7 +289,7 @@ impl RapierSpace {
         if let Some(state_sync_callback) = state_sync_callback
             && let Some(direct_state_array) = direct_state_array
         {
-            callbacks.push(PendingQueryCallback::Callv {
+            callbacks.push(PendingQueryCallback::StateSyncWithArgs {
                 callable: state_sync_callback,
                 args: direct_state_array,
             });
@@ -573,9 +574,7 @@ impl RapierSpace {
     }
 
     pub fn get_last_step() -> real {
-        let project_settings = ProjectSettings::singleton();
-        let physics_fps =
-            project_settings.get_setting_with_override("physics/common/physics_ticks_per_second");
+        let physics_fps = RapierProjectSettings::read("physics/common/physics_ticks_per_second");
         let mut last_step = 1e-3;
         if !physics_fps.is_nil() {
             last_step = 1.0 / (physics_fps.to::<i32>() as f32);
@@ -583,14 +582,14 @@ impl RapierSpace {
         last_step
     }
 
-    pub fn set_default_area_param(&mut self, param: AreaParameter, value: Variant) {
+    pub fn set_default_area_param(&mut self, param: AreaParameter, value: &Variant) {
         match param {
-            AreaParameter::GRAVITY => self.default_gravity_value = variant_to_float(&value),
+            AreaParameter::GRAVITY => self.default_gravity_value = variant_to_float(value),
             AreaParameter::GRAVITY_VECTOR => {
                 self.default_gravity_dir = value.try_to().unwrap_or_default()
             }
-            AreaParameter::LINEAR_DAMP => self.default_linear_damping = variant_to_float(&value),
-            AreaParameter::ANGULAR_DAMP => self.default_angular_damping = variant_to_float(&value),
+            AreaParameter::LINEAR_DAMP => self.default_linear_damping = variant_to_float(value),
+            AreaParameter::ANGULAR_DAMP => self.default_angular_damping = variant_to_float(value),
             _ => {}
         }
     }
@@ -745,21 +744,27 @@ impl RapierSpace {
         physics_engine.world_import(self.get_state().get_id(), &world_settings, physics_objects);
     }
 
-    pub fn flush(&mut self) {
-        // Callbacks may call the server again while this flush holds pointers into physics data.
-        let _scope = crate::servers::rapier_off_thread::enter_scope();
+    pub fn flush(space_rid: &Rid) {
+        if releases_closing() {
+            return;
+        }
+        let _call = enter_call();
+        let Some(_flush) = Flush::begin(*space_rid) else {
+            return;
+        };
         let _span = crate::servers::rapier_profiler::scope(
             crate::servers::rapier_profiler::Span::FlushQueries,
         );
-        // Kept across frames for its allocation, taken out because a callback can re-enter.
-        let mut callbacks = std::mem::take(&mut self.query_callbacks);
-        callbacks.clear();
-        {
+        let mut callbacks = {
             let _span = crate::servers::rapier_profiler::scope(
                 crate::servers::rapier_profiler::Span::FlushCollect,
             );
             let physics_data = physics_data();
-            let state = self.get_state();
+            let Some(space) = physics_data.spaces.get_mut(space_rid) else {
+                return;
+            };
+            let mut callbacks = std::mem::take(&mut space.query_callbacks);
+            let state = space.get_state();
             RapierSpace::collect_query_callbacks(
                 state.get_active_list(),
                 state.get_deactivated_state_sync_list(),
@@ -770,7 +775,12 @@ impl RapierSpace {
                 &physics_data.ids,
                 &mut callbacks,
             );
-        }
+            // Consume the collected work before script can enqueue new queries.
+            space.get_mut_state().reset_state_query_list();
+            space.get_mut_state().reset_deactivated_state_sync_list();
+            space.update_after_queries(&mut physics_data.collision_objects, &physics_data.ids);
+            callbacks
+        };
         {
             let _span = crate::servers::rapier_profiler::scope(
                 crate::servers::rapier_profiler::Span::FlushDispatch,
@@ -779,21 +789,29 @@ impl RapierSpace {
                 crate::servers::rapier_profiler::Gauge::FlushCallbacks,
                 callbacks.len() as u64,
             );
+            // A callback can grow either map. Keep only owned values across script calls.
             for callback in callbacks.drain(..) {
                 callback.call();
             }
         }
-        self.query_callbacks = callbacks;
-        let physics_data = physics_data();
-        self.get_mut_state().reset_state_query_list();
-        self.get_mut_state().reset_deactivated_state_sync_list();
-        self.update_after_queries(&mut physics_data.collision_objects, &physics_data.ids);
+        if let Some(space) = physics_data().spaces.get_mut(space_rid) {
+            space.query_callbacks = callbacks;
+        }
+    }
+
+    pub(crate) fn release_direct_state(&mut self) {
+        if let Some(direct_access) = self.direct_access.take() {
+            // Direct state is an Object and can own user values through metadata.
+            defer_release(move || {
+                if direct_access.is_instance_valid() {
+                    direct_access.free();
+                }
+            });
+        }
     }
 }
 impl Drop for RapierSpace {
     fn drop(&mut self) {
-        if let Some(direct_access) = self.direct_access.take() {
-            direct_access.free();
-        }
+        self.release_direct_state();
     }
 }

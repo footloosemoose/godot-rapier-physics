@@ -2,6 +2,7 @@ use godot::prelude::*;
 
 use super::types::*;
 use crate::rapier_wrapper::prelude::*;
+use crate::servers::rapier_off_thread::DeferredGodot;
 use crate::servers::rapier_physics_singleton::PhysicsSpaces;
 use crate::servers::rapier_physics_singleton::RapierId;
 use crate::types::Vector;
@@ -11,7 +12,7 @@ pub struct RapierFluid {
     density: real,
     space: Rid,
     space_id: WorldHandle,
-    effects: Array<Option<Gd<Resource>>>,
+    effects: Option<DeferredGodot<Array<Option<Gd<Resource>>>>>,
     fluid_handle: HandleDouble,
     points: Vec<Vector>,
     velocities: Vec<Vector>,
@@ -25,7 +26,7 @@ impl RapierFluid {
             density: 1.0,
             space: Rid::Invalid,
             space_id: WorldHandle::default(),
-            effects: Array::default(),
+            effects: None,
             fluid_handle: invalid_handle_double(),
             points: Vec::new(),
             velocities: Vec::new(),
@@ -228,14 +229,22 @@ impl RapierFluid {
         }
     }
 
-    pub fn set_effects(
+    pub(crate) fn set_effects(
         &mut self,
-        effects: Array<Option<Gd<Resource>>>,
+        effects: DeferredGodot<Array<Option<Gd<Resource>>>>,
         physics_engine: &mut PhysicsEngine,
     ) {
-        if self.effects != effects {
-            self.effects = effects.clone();
+        if self.effects.as_deref() != Some(&*effects) {
+            self.effects = Some(effects);
         }
+        self.apply_effects(physics_engine);
+    }
+
+    pub(crate) fn release_effects(&mut self) {
+        self.effects = None;
+    }
+
+    fn apply_effects(&self, physics_engine: &mut PhysicsEngine) {
         if !self.is_valid() {
             return;
         }
@@ -245,9 +254,10 @@ impl RapierFluid {
             return;
         }
         physics_engine.fluid_clear_effects(self.space_id, self.fluid_handle);
-        for effect in self.effects.iter_shared().flatten() {
-            let effect = effect.clone();
-            self.set_effect(&effect, physics_engine);
+        if let Some(effects) = &self.effects {
+            for effect in effects.iter_shared().flatten() {
+                self.set_effect(&effect, physics_engine);
+            }
         }
     }
 
@@ -285,7 +295,7 @@ impl RapierFluid {
                 // Only set points and effects if fluid was actually created
                 if self.fluid_handle.is_valid() {
                     self.set_points(self.points.clone(), physics_engine);
-                    self.set_effects(self.effects.clone(), physics_engine);
+                    self.apply_effects(physics_engine);
                 }
             }
         }

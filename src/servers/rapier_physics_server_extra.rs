@@ -36,11 +36,17 @@ macro_rules! make_rapier_server_godot_impl {
         use $crate::joints::rapier_joint::IRapierJoint;
         use $crate::joints::rapier_joint::RapierJoint;
         use $crate::joints::rapier_joint_base::RapierJointType;
-        use $crate::servers::rapier_off_thread::main_thread_call;
+        use $crate::servers::rapier_off_thread::{DeferredGodot, main_thread_call};
         use $crate::servers::rapier_physics_server_extra::RapierBodyParam;
         use $crate::servers::try_rapier_physics_server;
         #[godot_api]
         impl $class {
+            // The message queue must release values without binding the server.
+            #[func(gd_self)]
+            fn _release_deferred_physics_values(_server: Gd<Self>) {
+                $crate::servers::rapier_off_thread::release_deferred();
+            }
+
             #[constant]
             pub const BODY_PARAM_CONTACT_SKIN: i32 = 0;
             #[constant]
@@ -71,13 +77,14 @@ macro_rules! make_rapier_server_godot_impl {
             /// If [param param] is [member BODY_PARAM_MASSLESS] (3), sets if the body is massless or not.
             /// If [param param] is [member BODY_PARAM_ADDITIONAL_SOLVER_ITERATIONS] (4), sets extra solver iterations for this body.
             pub fn body_set_extra_param(body: Rid, param: i32, value: Variant) {
-                main_thread_call!(body_set_extra_param, body);
+                let value = DeferredGodot::variant(value);
+                main_thread_call!(body_set_extra_param);
                 let physics_data = physics_data();
                 if let Some(body) = physics_data.collision_objects.get_mut(&body) {
                     if let Some(body) = body.get_mut_body() {
                         body.set_extra_param(
                             RapierBodyParam::from_i32(param),
-                            value,
+                            &value,
                             &mut physics_data.physics_engine,
                         );
                     }
@@ -91,7 +98,7 @@ macro_rules! make_rapier_server_godot_impl {
             /// If [param param] is [member BODY_PARAM_SOFT_CCD] (2), gets the body's soft_ccd value.
             /// If [param param] is [member BODY_PARAM_MASSLESS] (3), gets if the body is massless or not.
             pub fn body_get_extra_param(body: Rid, param: i32) -> Variant {
-                main_thread_call!(body_get_extra_param, body);
+                main_thread_call!(body_get_extra_param);
                 let physics_data = physics_data();
                 if let Some(body) = physics_data.collision_objects.get(&body) {
                     if let Some(body) = body.get_body() {
@@ -107,7 +114,7 @@ macro_rules! make_rapier_server_godot_impl {
             /// them in GDScript. A [param threshold] of `0.0` reports every contact, and is the
             /// default. Rapier uses the lower threshold of the two colliders in a pair.
             pub fn body_set_contact_force_threshold(body: Rid, threshold: real) {
-                main_thread_call!(body_set_contact_force_threshold, body);
+                main_thread_call!(body_set_contact_force_threshold);
                 let physics_data = physics_data();
                 if let Some(body) = physics_data.collision_objects.get_mut(&body)
                     && let Some(body) = body.get_mut_body()
@@ -119,7 +126,7 @@ macro_rules! make_rapier_server_godot_impl {
             #[func]
             /// Get the contact force threshold set by [method body_set_contact_force_threshold].
             pub fn body_get_contact_force_threshold(body: Rid) -> real {
-                main_thread_call!(body_get_contact_force_threshold, body);
+                main_thread_call!(body_get_contact_force_threshold);
                 let physics_data = physics_data();
                 if let Some(body) = physics_data.collision_objects.get(&body)
                     && let Some(body) = body.get_body()
@@ -137,7 +144,7 @@ macro_rules! make_rapier_server_godot_impl {
             /// Needs the same contact reporting as the built-in contact getters;
             /// [method body_get_total_friction_impulse] gives the body-wide total without it.
             pub fn body_get_contact_tangent_impulse(body: Rid, contact_idx: i32) -> real {
-                main_thread_call!(body_get_contact_tangent_impulse, body);
+                main_thread_call!(body_get_contact_tangent_impulse);
                 let physics_data = physics_data();
                 if let Some(body) = physics_data.collision_objects.get(&body)
                     && let Some(body) = body.get_body()
@@ -153,7 +160,7 @@ macro_rules! make_rapier_server_godot_impl {
             /// [member RigidBody2D.max_contacts_reported].
             /// Divide by the step delta for a force.
             pub fn body_get_total_contact_impulse(body: Rid) -> Vector {
-                main_thread_call!(body_get_total_contact_impulse, body);
+                main_thread_call!(body_get_total_contact_impulse);
                 let physics_data = physics_data();
                 if let Some(body) = physics_data.collision_objects.get(&body)
                     && let Some(body) = body.get_body()
@@ -172,7 +179,7 @@ macro_rules! make_rapier_server_godot_impl {
             /// Get the strongest single contact impulse magnitude acting on a body this step.
             /// Useful for impact damage, where the peak matters more than the sum.
             pub fn body_get_max_contact_impulse(body: Rid) -> real {
-                main_thread_call!(body_get_max_contact_impulse, body);
+                main_thread_call!(body_get_max_contact_impulse);
                 let physics_data = physics_data();
                 if let Some(body) = physics_data.collision_objects.get(&body)
                     && let Some(body) = body.get_body()
@@ -195,7 +202,7 @@ macro_rules! make_rapier_server_godot_impl {
             /// the contact tangent rather than the normal. High friction with a low normal impulse
             /// means the body is scraping rather than being pressed. Needs no contact reporting.
             pub fn body_get_total_friction_impulse(body: Rid) -> real {
-                main_thread_call!(body_get_total_friction_impulse, body);
+                main_thread_call!(body_get_total_friction_impulse);
                 let physics_data = physics_data();
                 if let Some(body) = physics_data.collision_objects.get(&body)
                     && let Some(body) = body.get_body()
@@ -216,7 +223,7 @@ macro_rules! make_rapier_server_godot_impl {
             /// Get the contact impulse [param body_a] receives from [param body_b] specifically.
             /// Returns a zero vector when the two are not touching.
             pub fn bodies_get_contact_impulse(body_a: Rid, body_b: Rid) -> Vector {
-                main_thread_call!(bodies_get_contact_impulse, body_a, body_b);
+                main_thread_call!(bodies_get_contact_impulse);
                 let physics_data = physics_data();
                 if let Some(object_a) = physics_data.collision_objects.get(&body_a)
                     && let Some(object_b) = physics_data.collision_objects.get(&body_b)
@@ -236,7 +243,7 @@ macro_rules! make_rapier_server_godot_impl {
             #[func]
             /// Get the kinetic energy of a body, combining its linear and angular motion.
             pub fn body_get_kinetic_energy(body: Rid) -> real {
-                main_thread_call!(body_get_kinetic_energy, body);
+                main_thread_call!(body_get_kinetic_energy);
                 let physics_data = physics_data();
                 if let Some(body) = physics_data.collision_objects.get(&body)
                     && let Some(body) = body.get_body()
@@ -253,7 +260,7 @@ macro_rules! make_rapier_server_godot_impl {
             /// Whether continuous collision detection actually ran for this body on the last
             /// step. Enabling CCD does not mean it engages every step; this reports when it did.
             pub fn body_is_ccd_active(body: Rid) -> bool {
-                main_thread_call!(body_is_ccd_active, body);
+                main_thread_call!(body_is_ccd_active);
                 let physics_data = physics_data();
                 if let Some(body) = physics_data.collision_objects.get(&body)
                     && let Some(body) = body.get_body()
@@ -272,7 +279,7 @@ macro_rules! make_rapier_server_godot_impl {
             /// joints, rope tension or stress visualisation. Divide by the step delta for a force.
             /// Multibody joints resolve their constraints in reduced coordinates and return zero.
             pub fn joint_get_reaction_impulse(joint: Rid) -> Vector {
-                main_thread_call!(joint_get_reaction_impulse, joint);
+                main_thread_call!(joint_get_reaction_impulse);
                 let physics_data = physics_data();
                 if let Some(joint) = physics_data.joints.get(&joint) {
                     let (linear, _) = physics_data.physics_engine.joint_get_reaction_impulse(
@@ -288,7 +295,7 @@ macro_rules! make_rapier_server_godot_impl {
             /// Get the world-space angular impulse a joint applied to hold its constraint on the
             /// last step. See [method joint_get_reaction_impulse] for the linear counterpart.
             pub fn joint_get_reaction_angular_impulse(joint: Rid) -> Angle {
-                main_thread_call!(joint_get_reaction_angular_impulse, joint);
+                main_thread_call!(joint_get_reaction_angular_impulse);
                 let physics_data = physics_data();
                 if let Some(joint) = physics_data.joints.get(&joint) {
                     let (_, angular) = physics_data.physics_engine.joint_get_reaction_impulse(
@@ -305,7 +312,8 @@ macro_rules! make_rapier_server_godot_impl {
             /// If [param param] is [member JOINT_TYPE] (0), sets if multibody or not.
             /// Use [member JOINT_TYPE_IMPULSE_JOINT] (0) for impulse joints, [member JOINT_TYPE_MULTIBODY_JOINT] (1) for multibody joints or [member JOINT_TYPE_MULTIBODY_KINEMATIC_JOINT] (2) for multibody kinematic joint.
             pub fn joint_set_extra_param(joint: Rid, param: i32, value: Variant) {
-                main_thread_call!(joint_set_extra_param, joint);
+                let value = DeferredGodot::variant(value);
+                main_thread_call!(joint_set_extra_param);
                 if param == Self::JOINT_TYPE {
                     if let Ok(value) = value.try_to::<i32>() {
                         let joint_type = match value {
@@ -331,7 +339,7 @@ macro_rules! make_rapier_server_godot_impl {
             /// If [param param] is [member JOINT_TYPE] (0), gets if the joint is multibody or not.
             /// Returns [member JOINT_TYPE_IMPULSE_JOINT] (0) for impulse joints, [member JOINT_TYPE_MULTIBODY_JOINT] (1) for multibody joints or [member JOINT_TYPE_MULTIBODY_KINEMATIC_JOINT] (2) for multibody kinematic joint.
             pub fn joint_get_extra_param(joint: Rid, param: i32) -> Variant {
-                main_thread_call!(joint_get_extra_param, joint);
+                main_thread_call!(joint_get_extra_param);
                 if param == Self::JOINT_TYPE {
                     let physics_data = physics_data();
                     if let Some(joint) = physics_data.joints.get(&joint) {
@@ -351,7 +359,7 @@ macro_rules! make_rapier_server_godot_impl {
             /// Solve inverse kinematics for a multibody joint to reach a target transform.
             /// This automatically applies the computed joint displacements.
             pub fn joint_solve_inverse_kinematics(joint: Rid, target_transform: Transform) {
-                main_thread_call!(joint_solve_inverse_kinematics, joint);
+                main_thread_call!(joint_solve_inverse_kinematics);
                 use $crate::rapier_wrapper::convert::vector_to_rapier;
                 let physics_data = physics_data();
                 if let Some(joint_obj) = physics_data.joints.get_mut(&joint) {
@@ -394,7 +402,7 @@ macro_rules! make_rapier_server_godot_impl {
                 epsilon_linear: real,
                 epsilon_angular: real,
             ) {
-                main_thread_call!(joint_set_ik_options, joint);
+                main_thread_call!(joint_set_ik_options);
                 let physics_data = physics_data();
                 if let Some(joint_obj) = physics_data.joints.get_mut(&joint) {
                     use rapier::dynamics::InverseKinematicsOption;
@@ -416,7 +424,7 @@ macro_rules! make_rapier_server_godot_impl {
             /// Reset IK options to Rapier's default values.
             /// Default values: damping=1.0, max_iterations=10, constrained_axes=63, epsilon_linear=0.001, epsilon_angular=0.001
             pub fn joint_reset_ik_options(joint: Rid) {
-                main_thread_call!(joint_reset_ik_options, joint);
+                main_thread_call!(joint_reset_ik_options);
                 let physics_data = physics_data();
                 if let Some(joint_obj) = physics_data.joints.get_mut(&joint) {
                     use rapier::dynamics::InverseKinematicsOption;
@@ -432,7 +440,7 @@ macro_rules! make_rapier_server_godot_impl {
                 damping: real,
                 enabled: bool,
             ) {
-                main_thread_call!(joint_set_motor_position_options, joint);
+                main_thread_call!(joint_set_motor_position_options);
                 let physics_data = physics_data();
                 if let Some(RapierJoint::RapierRevoluteJoint(revolute)) =
                     physics_data.joints.get_mut(&joint)
@@ -525,7 +533,7 @@ macro_rules! make_rapier_server_godot_impl {
             /// Higher [param natural_frequency] is stiffer; [param damping_ratio] 1 is
             /// critically damped.
             pub fn joint_set_softness(joint: Rid, natural_frequency: real, damping_ratio: real) {
-                main_thread_call!(joint_set_softness, joint);
+                main_thread_call!(joint_set_softness);
                 let physics_data = physics_data();
                 if let Some(joint) = physics_data.joints.get(&joint) {
                     physics_data.physics_engine.joint_set_softness(
@@ -540,7 +548,7 @@ macro_rules! make_rapier_server_godot_impl {
             #[func]
             /// Enable or disable [param joint] without destroying it.
             pub fn joint_set_enabled(joint: Rid, enabled: bool) {
-                main_thread_call!(joint_set_enabled, joint);
+                main_thread_call!(joint_set_enabled);
                 let physics_data = physics_data();
                 if let Some(joint) = physics_data.joints.get(&joint) {
                     physics_data.physics_engine.joint_set_enabled(
@@ -564,7 +572,7 @@ macro_rules! make_rapier_server_godot_impl {
                 body_a: Rid,
                 body_b: Rid,
             ) {
-                main_thread_call!(joint_make_rope, joint, body_a, body_b);
+                main_thread_call!(joint_make_rope);
                 let physics_data = physics_data();
                 let Some(mut physics_singleton) = try_rapier_physics_server() else {
                     return;
@@ -609,7 +617,7 @@ macro_rules! make_rapier_server_godot_impl {
             ///
             /// The anchor is in world space.
             pub fn joint_make_fixed(joint: Rid, anchor: Vector, body_a: Rid, body_b: Rid) {
-                main_thread_call!(joint_make_fixed, joint, body_a, body_b);
+                main_thread_call!(joint_make_fixed);
                 let physics_data = physics_data();
                 let Some(mut physics_singleton) = try_rapier_physics_server() else {
                     return;
@@ -669,7 +677,7 @@ macro_rules! make_rapier_server_godot_impl {
             #[func]
             /// Set the space of the fluid.
             pub(crate) fn fluid_set_space(fluid_rid: Rid, space_rid: Rid) {
-                main_thread_call!(fluid_set_space, fluid_rid, space_rid);
+                main_thread_call!(fluid_set_space);
                 let physics_data = physics_data();
                 if let Some(fluid) = physics_data.fluids.get_mut(&fluid_rid) {
                     fluid.set_space(
@@ -683,7 +691,7 @@ macro_rules! make_rapier_server_godot_impl {
             #[func]
             /// Set the density of the fluid.
             pub(crate) fn fluid_set_density(fluid_rid: Rid, density: real) {
-                main_thread_call!(fluid_set_density, fluid_rid);
+                main_thread_call!(fluid_set_density);
                 let physics_data = physics_data();
                 if let Some(fluid) = physics_data.fluids.get_mut(&fluid_rid) {
                     fluid.set_density(density, &mut physics_data.physics_engine);
@@ -693,7 +701,11 @@ macro_rules! make_rapier_server_godot_impl {
             #[func]
             /// Set the effects of the fluid.
             pub(crate) fn fluid_set_effects(fluid_rid: Rid, effects: Array<Option<Gd<Resource>>>) {
-                main_thread_call!(fluid_set_effects, fluid_rid);
+                let effects = DeferredGodot::new(effects);
+                main_thread_call!(fluid_set_effects);
+                if $crate::servers::rapier_off_thread::releases_closing() {
+                    return;
+                }
                 let physics_data = physics_data();
                 if let Some(fluid) = physics_data.fluids.get_mut(&fluid_rid) {
                     fluid.set_effects(effects, &mut physics_data.physics_engine);
@@ -703,7 +715,7 @@ macro_rules! make_rapier_server_godot_impl {
             #[func]
             /// Get the points of the fluid particles.
             pub(crate) fn fluid_get_points(fluid_rid: Rid) -> PackedVectorArray {
-                main_thread_call!(fluid_get_points, fluid_rid);
+                main_thread_call!(fluid_get_points);
                 let physics_data = physics_data();
                 if let Some(fluid) = physics_data.fluids.get_mut(&fluid_rid) {
                     return PackedVectorArray::from(
@@ -718,7 +730,7 @@ macro_rules! make_rapier_server_godot_impl {
             #[func]
             /// Get the velocities of the fluid particles.
             pub(crate) fn fluid_get_velocities(fluid_rid: Rid) -> PackedVectorArray {
-                main_thread_call!(fluid_get_velocities, fluid_rid);
+                main_thread_call!(fluid_get_velocities);
                 let physics_data = physics_data();
                 if let Some(fluid) = physics_data.fluids.get_mut(&fluid_rid) {
                     return PackedVectorArray::from(
@@ -733,7 +745,7 @@ macro_rules! make_rapier_server_godot_impl {
             #[func]
             /// Get the accelerations of the fluid particles.
             pub(crate) fn fluid_get_accelerations(fluid_rid: Rid) -> PackedVectorArray {
-                main_thread_call!(fluid_get_accelerations, fluid_rid);
+                main_thread_call!(fluid_get_accelerations);
                 let physics_data = physics_data();
                 if let Some(fluid) = physics_data.fluids.get_mut(&fluid_rid) {
                     return PackedVectorArray::from(
@@ -751,7 +763,7 @@ macro_rules! make_rapier_server_godot_impl {
                 fluid_rid: Rid,
                 aabb: $crate::types::Rect,
             ) -> PackedInt32Array {
-                main_thread_call!(fluid_get_particles_in_aabb, fluid_rid);
+                main_thread_call!(fluid_get_particles_in_aabb);
                 let physics_data = physics_data();
                 if let Some(fluid) = physics_data.fluids.get_mut(&fluid_rid) {
                     let indices =
@@ -768,7 +780,7 @@ macro_rules! make_rapier_server_godot_impl {
                 center: $crate::types::Vector,
                 radius: real,
             ) -> PackedInt32Array {
-                main_thread_call!(fluid_get_particles_in_ball, fluid_rid);
+                main_thread_call!(fluid_get_particles_in_ball);
                 let physics_data = physics_data();
                 if let Some(fluid) = physics_data.fluids.get_mut(&fluid_rid) {
                     let indices = fluid.get_particles_in_ball(
@@ -784,7 +796,7 @@ macro_rules! make_rapier_server_godot_impl {
             #[func]
             /// Get interaction groups mask.
             pub(crate) fn fluid_get_collision_mask(fluid_rid: Rid) -> u32 {
-                main_thread_call!(fluid_get_collision_mask, fluid_rid);
+                main_thread_call!(fluid_get_collision_mask);
                 let physics_data = physics_data();
                 if let Some(fluid) = physics_data.fluids.get_mut(&fluid_rid) {
                     let interaction_groups = fluid.get_interaction_groups();
@@ -796,7 +808,7 @@ macro_rules! make_rapier_server_godot_impl {
             #[func]
             /// Set interaction groups mask.
             pub(crate) fn fluid_set_collision_masks(fluid_rid: Rid, mask: u32, layer: u32) {
-                main_thread_call!(fluid_set_collision_masks, fluid_rid);
+                main_thread_call!(fluid_set_collision_masks);
                 let physics_data = physics_data();
                 if let Some(fluid) = physics_data.fluids.get_mut(&fluid_rid) {
                     let mut interaction_groups = fluid.get_interaction_groups();
@@ -812,7 +824,7 @@ macro_rules! make_rapier_server_godot_impl {
             #[func]
             /// Get interaction groups layer.
             pub(crate) fn fluid_get_collision_layer(fluid_rid: Rid) -> u32 {
-                main_thread_call!(fluid_get_collision_layer, fluid_rid);
+                main_thread_call!(fluid_get_collision_layer);
                 let physics_data = physics_data();
                 if let Some(fluid) = physics_data.fluids.get_mut(&fluid_rid) {
                     let interaction_groups = fluid.get_interaction_groups();
@@ -824,7 +836,7 @@ macro_rules! make_rapier_server_godot_impl {
             #[func]
             /// Set the points of the fluid particles.
             pub(crate) fn fluid_set_points(fluid_rid: Rid, points: PackedVectorArray) {
-                main_thread_call!(fluid_set_points, fluid_rid);
+                main_thread_call!(fluid_set_points);
                 let physics_data = physics_data();
                 if let Some(fluid) = physics_data.fluids.get_mut(&fluid_rid) {
                     fluid.set_points(points.to_vec(), &mut physics_data.physics_engine);
@@ -838,7 +850,7 @@ macro_rules! make_rapier_server_godot_impl {
                 points: PackedVectorArray,
                 velocities: PackedVectorArray,
             ) {
-                main_thread_call!(fluid_set_points_and_velocities, fluid_rid);
+                main_thread_call!(fluid_set_points_and_velocities);
                 let physics_data = physics_data();
                 if let Some(fluid) = physics_data.fluids.get_mut(&fluid_rid) {
                     fluid.set_points_and_velocities(
@@ -856,7 +868,7 @@ macro_rules! make_rapier_server_godot_impl {
                 points: PackedVectorArray,
                 velocities: PackedVectorArray,
             ) {
-                main_thread_call!(fluid_add_points_and_velocities, fluid_rid);
+                main_thread_call!(fluid_add_points_and_velocities);
                 let physics_data = physics_data();
                 if let Some(fluid) = physics_data.fluids.get_mut(&fluid_rid) {
                     fluid.add_points_and_velocities(
@@ -870,7 +882,7 @@ macro_rules! make_rapier_server_godot_impl {
             #[func]
             /// Delete the points of the fluid particles.
             pub(crate) fn fluid_delete_points(fluid_rid: Rid, indices: PackedInt32Array) {
-                main_thread_call!(fluid_delete_points, fluid_rid);
+                main_thread_call!(fluid_delete_points);
                 let physics_data = physics_data();
                 if let Some(fluid) = physics_data.fluids.get_mut(&fluid_rid) {
                     let mut indices = indices.to_vec();
@@ -883,7 +895,7 @@ macro_rules! make_rapier_server_godot_impl {
             #[func]
             /// Get the active bodies in the space.
             fn space_get_active_bodies(space: Rid) -> Array<Rid> {
-                main_thread_call!(space_get_active_bodies, space);
+                main_thread_call!(space_get_active_bodies);
                 let Some(physics_singleton) = try_rapier_physics_server() else {
                     return Array::default();
                 };
@@ -897,13 +909,7 @@ macro_rules! make_rapier_server_godot_impl {
             #[func]
             /// Get the bodies transform in the space.
             fn space_get_bodies_transform(space: Rid, bodies: Array<Rid>) -> Array<Transform> {
-                main_thread_call!(space_get_bodies_transform, space);
-                if !$crate::servers::rapier_off_thread::rids_ready(
-                    "space_get_bodies_transform",
-                    bodies.iter_shared(),
-                ) {
-                    return Array::new();
-                }
+                main_thread_call!(space_get_bodies_transform);
                 let Some(physics_singleton) = try_rapier_physics_server() else {
                     return Array::default();
                 };
@@ -917,11 +923,10 @@ macro_rules! make_rapier_server_godot_impl {
             #[func]
             /// Step the space forward.
             pub fn space_step(space: Rid, delta: f32) {
-                main_thread_call!(space_step, space);
+                main_thread_call!(space_step);
                 let Some(mut physics_singleton) = try_rapier_physics_server() else {
                     return;
                 };
-                let _scope = $crate::servers::rapier_off_thread::enter_scope();
                 let mut physics_server = physics_singleton.bind_mut();
                 let implementation = physics_server.implementation.get_mut();
                 implementation.free_off_thread_rids();
@@ -931,7 +936,7 @@ macro_rules! make_rapier_server_godot_impl {
             #[func]
             /// Flush the space queries. Used after space_step.
             fn space_flush_queries(space: Rid) {
-                main_thread_call!(space_flush_queries, space);
+                main_thread_call!(space_flush_queries);
                 RapierPhysicsServerImpl::space_flush_queries(&space);
             }
 
@@ -942,7 +947,7 @@ macro_rules! make_rapier_server_godot_impl {
             /// step. Calling it or not doesn't change the next step. Its cost grows with the size
             /// of the space.
             fn space_update_queries(space: Rid) {
-                main_thread_call!(space_update_queries, space);
+                main_thread_call!(space_update_queries);
                 let Some(physics_singleton) = try_rapier_physics_server() else {
                     return;
                 };
@@ -956,7 +961,7 @@ macro_rules! make_rapier_server_godot_impl {
             #[func]
             /// Get the id of the object by rid. The id can be saved and used when reloading the scene.
             fn get_rapier_id(rid: Rid) -> i64 {
-                main_thread_call!(get_rapier_id, rid);
+                main_thread_call!(get_rapier_id);
                 let Some(physics_singleton) = try_rapier_physics_server() else {
                     return 0;
                 };

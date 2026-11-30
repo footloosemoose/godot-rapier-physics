@@ -281,6 +281,7 @@ impl IPhysicsDirectBodyState2DExtension for RapierDirectBodyState2D {
             crate::servers::rapier_off_thread::on_main_thread(),
             "get_space_state: Rapier physics was called off the main thread"
         );
+        let _call = crate::servers::rapier_off_thread::enter_call();
         crate::servers::rapier_off_thread::drain_singleton();
         self.get_space_state_impl()
     }

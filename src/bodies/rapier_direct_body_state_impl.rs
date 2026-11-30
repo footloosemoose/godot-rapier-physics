@@ -187,7 +187,7 @@ impl RapierDirectBodyStateImpl {
         {
             body.set_state(
                 BodyState::TRANSFORM,
-                transform.to_variant(),
+                &transform.to_variant(),
                 &mut physics_data.physics_engine,
                 &mut physics_data.spaces,
                 &physics_data.ids,

@@ -110,14 +110,14 @@ impl RapierPhysicsServerImpl {
         }
     }
 
-    pub(super) fn shape_set_data_now(&mut self, shape: Rid, data: Variant) {
+    pub(super) fn shape_set_data_now(&mut self, shape: Rid, data: &Variant) {
         {
             let physics_data = physics_data();
             let mut owners = None;
             let mut shape_id = RapierId::default();
             if let Some(shape) = physics_data.shapes.get_mut(&shape) {
                 shape_id = shape.get_base().get_id();
-                shape.set_data(data, &mut physics_data.physics_engine);
+                shape.set_data(data.clone(), &mut physics_data.physics_engine);
                 owners = Some(shape.get_base().get_owners().clone());
             }
             if shape_id == RapierId::default() {
@@ -295,6 +295,9 @@ impl RapierPhysicsServerImpl {
             godot_error!(
                 "Space state is inaccessible right now, wait for iteration or physics process notification."
             );
+            return None;
+        }
+        if off_thread::releases_closing() {
             return None;
         }
         let physics_data = physics_data();
@@ -561,9 +564,10 @@ impl RapierPhysicsServerImpl {
     }
 
     pub(super) fn area_set_param(&mut self, area: Rid, param: AreaParameter, value: Variant) {
+        let value = off_thread::DeferredGodot::variant(value);
         let physics_data = physics_data();
         if let Some(space) = physics_data.spaces.get_mut(&area) {
-            space.set_default_area_param(param, value);
+            space.set_default_area_param(param, &value);
             return;
         }
         let mut area_update_mode = AreaUpdateMode::None;
@@ -572,7 +576,7 @@ impl RapierPhysicsServerImpl {
             && let Some(area) = area.get_mut_area()
         {
             area_update_mode =
-                area.set_param(param, value, &mut physics_data.spaces, &physics_data.ids);
+                area.set_param(param, &value, &mut physics_data.spaces, &physics_data.ids);
             area_id = area.get_base().get_id();
         }
         if area_id == RapierId::default() {
@@ -712,6 +716,10 @@ impl RapierPhysicsServerImpl {
     }
 
     pub(super) fn area_set_monitor_callback(&mut self, area: Rid, callback: Callable) {
+        let callback = off_thread::DeferredGodot::new(callback);
+        if off_thread::releases_closing() {
+            return;
+        }
         let physics_data = physics_data();
         if let Some(area) = physics_data.collision_objects.get_mut(&area)
             && let Some(area) = area.get_mut_area()
@@ -726,6 +734,10 @@ impl RapierPhysicsServerImpl {
     }
 
     pub(super) fn area_set_area_monitor_callback(&mut self, area: Rid, callback: Callable) {
+        let callback = off_thread::DeferredGodot::new(callback);
+        if off_thread::releases_closing() {
+            return;
+        }
         let physics_data = physics_data();
         if let Some(area) = physics_data.collision_objects.get_mut(&area)
             && let Some(area) = area.get_mut_area()
@@ -1113,13 +1125,14 @@ impl RapierPhysicsServerImpl {
     }
 
     pub(super) fn body_set_param(&mut self, body: Rid, param: BodyParameter, value: Variant) {
+        let value = off_thread::DeferredGodot::variant(value);
         let physics_data = physics_data();
         if let Some(body) = physics_data.collision_objects.get_mut(&body)
             && let Some(body) = body.get_mut_body()
         {
             body.set_param(
                 param,
-                value,
+                &value,
                 &mut physics_data.physics_engine,
                 &mut physics_data.spaces,
                 &physics_data.ids,
@@ -1151,13 +1164,14 @@ impl RapierPhysicsServerImpl {
     }
 
     pub(super) fn body_set_state(&mut self, body: Rid, state: BodyState, value: Variant) {
+        let value = off_thread::DeferredGodot::variant(value);
         let physics_data = physics_data();
         if let Some(body) = physics_data.collision_objects.get_mut(&body)
             && let Some(body) = body.get_mut_body()
         {
             body.set_state(
                 state,
-                value,
+                &value,
                 &mut physics_data.physics_engine,
                 &mut physics_data.spaces,
                 &physics_data.ids,
@@ -1484,6 +1498,10 @@ impl RapierPhysicsServerImpl {
     }
 
     pub(super) fn body_set_state_sync_callback(&mut self, body: Rid, callable: Callable) {
+        let callable = off_thread::DeferredGodot::new(callable);
+        if off_thread::releases_closing() {
+            return;
+        }
         let physics_data = physics_data();
         if let Some(body) = physics_data.collision_objects.get_mut(&body)
             && let Some(body) = body.get_mut_body()
@@ -1498,6 +1516,11 @@ impl RapierPhysicsServerImpl {
         callable: Callable,
         userdata: Variant,
     ) {
+        let callable = off_thread::DeferredGodot::new(callable);
+        let userdata = off_thread::DeferredGodot::variant(userdata);
+        if off_thread::releases_closing() {
+            return;
+        }
         let physics_data = physics_data();
         if let Some(body) = physics_data.collision_objects.get_mut(&body)
             && let Some(body) = body.get_mut_body()
@@ -1578,6 +1601,9 @@ impl RapierPhysicsServerImpl {
             godot_error!(
                 "Body state is inaccessible right now, wait for iteration or physics process notification."
             );
+            return None;
+        }
+        if off_thread::releases_closing() {
             return None;
         }
         let physics_data = physics_data();
@@ -2493,12 +2519,20 @@ impl RapierPhysicsServerImpl {
     }
 
     pub(super) fn free_off_thread_rids(&mut self) {
+        if off_thread::flushing_callbacks() {
+            return;
+        }
         for rid in std::mem::take(&mut self.pending_frees) {
             self.free_rid_now(rid);
         }
     }
 
     pub(super) fn free_rid_now(&mut self, rid: Rid) {
+        // A callback may still hold a direct-state object that is freed with its body or space.
+        if off_thread::flushing_callbacks() {
+            self.defer_free(rid);
+            return;
+        }
         let physics_data = physics_data();
         let mut space_to_reset = Rid::Invalid;
         if let Some(mut shape) = physics_data.shapes.remove(&rid) {
@@ -2582,16 +2616,15 @@ impl RapierPhysicsServerImpl {
 
     pub(super) fn step(&mut self, step: f32) {
         self.free_off_thread_rids();
-        let physics_data = physics_data();
         if !self.active {
             return;
         }
         self.stepped = true;
         self.active_objects = 0;
-        let active_spaces = physics_data.active_spaces.clone();
+        let active_spaces = physics_data().active_spaces.clone();
         for space_rid in active_spaces.values() {
             self.space_step(space_rid, step);
-            if let Some(space) = physics_data.spaces.get(space_rid) {
+            if let Some(space) = physics_data().spaces.get(space_rid) {
                 self.active_objects += space.get_state().get_active_objects();
             }
         }
@@ -2617,7 +2650,6 @@ impl RapierPhysicsServerImpl {
     }
 
     pub(super) fn space_step(&mut self, space_rid: &Rid, step: f32) {
-        let _scope = off_thread::enter_scope();
         let physics_data = physics_data();
         if !self.active {
             return;
@@ -2659,10 +2691,7 @@ impl RapierPhysicsServerImpl {
     }
 
     pub(super) fn space_flush_queries(space: &Rid) {
-        let physics_data = physics_data();
-        if let Some(space) = physics_data.spaces.get_mut(space) {
-            space.flush();
-        }
+        RapierSpace::flush(space);
     }
 
     pub(super) fn get_id(&self, rid: Rid) -> u64 {

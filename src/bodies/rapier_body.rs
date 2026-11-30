@@ -1,3 +1,6 @@
+use std::rc::Rc;
+
+use crate::servers::rapier_off_thread::{DeferredGodot, defer_release};
 use bodies::rapier_collision_object_base::CollisionObjectShape;
 use bodies::rapier_collision_object_base::CollisionObjectType;
 use bodies::rapier_collision_object_base::RapierCollisionObjectBase;
@@ -233,12 +236,12 @@ pub struct RapierBody {
     omit_force_integration: bool,
     can_sleep: bool,
     sleep: bool,
-    body_state_callback: Option<Callable>,
-    force_integration_callback: Option<Callable>,
+    body_state_callback: Option<Rc<DeferredGodot<Callable>>>,
+    force_integration_callback: Option<Rc<DeferredGodot<Callable>>>,
     direct_state: Option<Gd<PhysicsDirectBodyState>>,
     direct_state_array: VarArray,
-    direct_state_variant: Variant,
-    force_integration_array: VarArray,
+    direct_state_variant: Rc<Variant>,
+    force_integration_array: Option<Rc<DeferredGodot<VarArray>>>,
     state: RapierBodyState,
     base: RapierCollisionObjectBase,
 }
@@ -277,8 +280,8 @@ impl RapierBody {
             force_integration_callback: None,
             direct_state: None,
             direct_state_array: VarArray::new(),
-            direct_state_variant: Variant::nil(),
-            force_integration_array: VarArray::new(),
+            direct_state_variant: Rc::new(Variant::nil()),
+            force_integration_array: None,
             state,
             base: RapierCollisionObjectBase::new(id, rid, CollisionObjectType::Body),
         }
@@ -630,9 +633,9 @@ impl RapierBody {
         );
     }
 
-    pub fn set_state_sync_callback(
+    pub(crate) fn set_state_sync_callback(
         &mut self,
-        p_callable: Callable,
+        p_callable: DeferredGodot<Callable>,
         physics_spaces: &mut PhysicsSpaces,
         physics_ids: &PhysicsIds,
     ) {
@@ -647,31 +650,33 @@ impl RapierBody {
                     .body_remove_from_deactivated_state_sync_list(self.base.get_id());
             }
         } else {
-            self.body_state_callback = Some(p_callable);
+            self.body_state_callback = Some(Rc::new(p_callable));
         }
     }
 
-    pub fn get_state_sync_callback(&self) -> Option<&Callable> {
+    pub(crate) fn get_state_sync_callback(&self) -> Option<&Rc<DeferredGodot<Callable>>> {
         self.body_state_callback.as_ref()
     }
 
-    pub fn set_force_integration_callback(
+    pub(crate) fn set_force_integration_callback(
         &mut self,
-        callable: Callable,
-        udata: Variant,
+        callable: DeferredGodot<Callable>,
+        udata: DeferredGodot<Variant>,
         physics_spaces: &mut PhysicsSpaces,
         physics_ids: &PhysicsIds,
     ) {
-        self.force_integration_array.clear();
+        self.force_integration_array = None;
         self.force_integration_callback = None;
         if callable.is_valid() {
-            self.force_integration_callback = Some(callable);
+            self.force_integration_callback = Some(Rc::new(callable));
             self.create_direct_state();
             if let Some(direct_state) = self.direct_state_variant() {
-                self.force_integration_array.push(&direct_state);
+                let mut args = VarArray::new();
+                args.push(&direct_state);
                 if !udata.is_nil() {
-                    self.force_integration_array.push(&udata);
+                    args.push(&*udata);
                 }
+                self.force_integration_array = Some(Rc::new(DeferredGodot::new(args)));
             }
             if let Some(space) = physics_spaces.get_mut(&self.base.get_space(physics_ids)) {
                 space
@@ -685,11 +690,11 @@ impl RapierBody {
         }
     }
 
-    pub fn get_force_integration_array(&self) -> &VarArray {
-        &self.force_integration_array
+    pub(crate) fn get_force_integration_array(&self) -> Option<&Rc<DeferredGodot<VarArray>>> {
+        self.force_integration_array.as_ref()
     }
 
-    pub fn get_force_integration_callable(&self) -> Option<&Callable> {
+    pub(crate) fn get_force_integration_callable(&self) -> Option<&Rc<DeferredGodot<Callable>>> {
         self.force_integration_callback.as_ref()
     }
 
@@ -707,7 +712,7 @@ impl RapierBody {
         if self.direct_state.is_some() {
             self.direct_state = None;
             self.direct_state_array.clear();
-            self.direct_state_variant = Variant::nil();
+            self.direct_state_variant = Rc::new(Variant::nil());
         }
         None
     }
@@ -718,7 +723,7 @@ impl RapierBody {
         }
         self.direct_state = None;
         self.direct_state_array.clear();
-        self.direct_state_variant = Variant::nil();
+        self.direct_state_variant = Rc::new(Variant::nil());
         let mut direct_space_state = RapierDirectBodyState::new_alloc();
         {
             let mut direct_state = direct_space_state.bind_mut();
@@ -727,7 +732,7 @@ impl RapierBody {
         if direct_space_state.is_instance_valid() {
             let direct_state = direct_space_state.to_variant();
             self.direct_state_array.push(&direct_state);
-            self.direct_state_variant = direct_state.clone();
+            self.direct_state_variant = Rc::new(direct_state);
             self.direct_state = Some(direct_space_state.upcast());
         }
     }
@@ -740,10 +745,26 @@ impl RapierBody {
         &self.direct_state_array
     }
 
-    /// The same value the array holds, kept separately so dispatch can pass a borrowed slice
-    /// instead of handing Godot an Array: measured ~21% cheaper per call.
-    pub fn get_direct_state_variant(&self) -> &Variant {
-        &self.direct_state_variant
+    /// Kept separately so state sync can hold its argument across reentrant server calls.
+    pub fn get_direct_state_variant(&self) -> Rc<Variant> {
+        self.direct_state_variant.clone()
+    }
+
+    pub(crate) fn release_direct_state(&mut self) {
+        if let Some(direct_state) = self.direct_state.take() {
+            // Direct state is an Object and can own user values through metadata.
+            defer_release(move || {
+                if direct_state.is_instance_valid() {
+                    direct_state.free();
+                }
+            });
+        }
+    }
+
+    pub(crate) fn release_callbacks(&mut self) {
+        self.body_state_callback = None;
+        self.force_integration_callback = None;
+        self.force_integration_array = None;
     }
 
     pub fn add_area(&mut self, p_area: &RapierArea, space: &mut RapierSpace) {
@@ -1466,7 +1487,7 @@ impl RapierBody {
     pub fn set_param(
         &mut self,
         p_param: BodyParameter,
-        p_value: Variant,
+        p_value: &Variant,
         physics_engine: &mut PhysicsEngine,
         physics_spaces: &mut PhysicsSpaces,
         physics_ids: &PhysicsIds,
@@ -1479,9 +1500,9 @@ impl RapierBody {
                     return;
                 }
                 if p_param == BodyParameter::BOUNCE {
-                    self.bounce = variant_to_float(&p_value);
+                    self.bounce = variant_to_float(p_value);
                 } else {
-                    self.friction = variant_to_float(&p_value);
+                    self.friction = variant_to_float(p_value);
                 }
                 if !self.base.is_valid() {
                     return;
@@ -1500,7 +1521,7 @@ impl RapierBody {
                 {
                     return;
                 }
-                let mass_value = variant_to_float(&p_value);
+                let mass_value = variant_to_float(p_value);
                 if mass_value <= 0.0 {
                     return;
                 }
@@ -1521,7 +1542,7 @@ impl RapierBody {
                 {
                     return;
                 }
-                let inertia_value = variant_to_float(&p_value);
+                let inertia_value = variant_to_float(p_value);
                 if inertia_value == ANGLE_ZERO {
                     self.calculate_inertia = true;
                 } else {
@@ -1571,7 +1592,7 @@ impl RapierBody {
                 {
                     return;
                 }
-                let new_gravity_scale = variant_to_float(&p_value);
+                let new_gravity_scale = variant_to_float(p_value);
                 if self.gravity_scale != new_gravity_scale {
                     self.gravity_scale = new_gravity_scale;
                     if !self.using_area_gravity {
@@ -1631,7 +1652,7 @@ impl RapierBody {
                 {
                     return;
                 }
-                let new_value = variant_to_float(&p_value);
+                let new_value = variant_to_float(p_value);
                 if new_value != self.linear_damping {
                     self.linear_damping = new_value;
                     if !self.using_area_linear_damping {
@@ -1651,7 +1672,7 @@ impl RapierBody {
                 {
                     return;
                 }
-                let new_value = variant_to_float(&p_value);
+                let new_value = variant_to_float(p_value);
                 if new_value != self.angular_damping {
                     self.angular_damping = new_value;
                     if !self.using_area_angular_damping {
@@ -1688,7 +1709,7 @@ impl RapierBody {
     pub fn set_extra_param(
         &mut self,
         p_param: RapierBodyParam,
-        p_value: Variant,
+        p_value: &Variant,
         physics_engine: &mut PhysicsEngine,
     ) {
         match p_param {
@@ -1698,7 +1719,7 @@ impl RapierBody {
                 {
                     return;
                 }
-                self.contact_skin = variant_to_float(&p_value);
+                self.contact_skin = variant_to_float(p_value);
                 let mat = self.init_material();
                 let body_handle = self.base.get_body_handle();
                 let space_handle = self.base.get_space_id();
@@ -1711,7 +1732,7 @@ impl RapierBody {
                     return;
                 }
                 self.base
-                    .set_dominance(variant_to_int(&p_value) as i8, physics_engine);
+                    .set_dominance(variant_to_int(p_value) as i8, physics_engine);
                 let mat = self.init_material();
                 let body_handle = self.base.get_body_handle();
                 let space_handle = self.base.get_space_id();
@@ -1725,7 +1746,7 @@ impl RapierBody {
                 {
                     return;
                 }
-                self.soft_ccd_prediction = variant_to_float(&p_value);
+                self.soft_ccd_prediction = variant_to_float(p_value);
                 let mat = self.init_material();
                 let body_handle = self.base.get_body_handle();
                 let space_handle = self.base.get_space_id();
@@ -1734,7 +1755,7 @@ impl RapierBody {
                 }
             }
             RapierBodyParam::AdditionalSolverIterations => {
-                let iterations = variant_to_float(&p_value).max(0.0) as usize;
+                let iterations = variant_to_float(p_value).max(0.0) as usize;
                 self.additional_solver_iterations = iterations;
                 if self.base.is_valid() {
                     physics_engine.body_set_additional_solver_iterations(
@@ -1861,7 +1882,7 @@ impl RapierBody {
     pub fn set_state(
         &mut self,
         p_state: BodyState,
-        p_variant: Variant,
+        p_variant: &Variant,
         physics_engine: &mut PhysicsEngine,
         physics_spaces: &mut PhysicsSpaces,
         physics_ids: &PhysicsIds,
@@ -1906,7 +1927,7 @@ impl RapierBody {
                 {
                     godot_error!("Invalid body data.");
                 } else {
-                    self.set_angular_velocity(variant_to_float(&p_variant), physics_engine);
+                    self.set_angular_velocity(variant_to_float(p_variant), physics_engine);
                 }
                 #[cfg(feature = "dim3")]
                 if p_variant.get_type() != VariantType::VECTOR3 {
@@ -2568,9 +2589,7 @@ impl IRapierCollisionObject for RapierBody {
 }
 impl Drop for RapierBody {
     fn drop(&mut self) {
-        if let Some(direct_state) = &self.direct_state {
-            direct_state.clone().free();
-        }
+        self.release_direct_state();
     }
 }
 #[cfg(test)]

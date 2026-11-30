@@ -1,3 +1,6 @@
+use std::rc::Rc;
+
+use crate::servers::rapier_off_thread::DeferredGodot;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
@@ -278,8 +281,8 @@ pub struct RapierArea {
     angular_damp: real,
     priority: i32,
     monitorable: bool,
-    pub monitor_callback: Option<Callable>,
-    pub area_monitor_callback: Option<Callable>,
+    pub(crate) monitor_callback: Option<Rc<DeferredGodot<Callable>>>,
+    pub(crate) area_monitor_callback: Option<Rc<DeferredGodot<Callable>>>,
     pub state: RapierAreaState,
     base: RapierCollisionObjectBase,
 }
@@ -627,30 +630,30 @@ impl RapierArea {
         }
     }
 
-    pub fn set_monitor_callback(
+    pub(crate) fn set_monitor_callback(
         &mut self,
-        callback: Callable,
+        callback: DeferredGodot<Callable>,
         physics_engine: &mut PhysicsEngine,
         physics_spaces: &mut PhysicsSpaces,
         physics_ids: &PhysicsIds,
     ) {
         if callback.is_valid() {
-            self.monitor_callback = Some(callback);
+            self.monitor_callback = Some(Rc::new(callback));
         } else {
             self.monitor_callback = None;
         }
         self.recreate_shapes(physics_engine, physics_spaces, physics_ids);
     }
 
-    pub fn set_area_monitor_callback(
+    pub(crate) fn set_area_monitor_callback(
         &mut self,
-        callback: Callable,
+        callback: DeferredGodot<Callable>,
         physics_engine: &mut PhysicsEngine,
         physics_spaces: &mut PhysicsSpaces,
         physics_ids: &PhysicsIds,
     ) {
         if callback.is_valid() {
-            self.area_monitor_callback = Some(callback);
+            self.area_monitor_callback = Some(Rc::new(callback));
         } else {
             self.area_monitor_callback = None;
         }
@@ -660,7 +663,7 @@ impl RapierArea {
     pub fn set_param(
         &mut self,
         p_param: AreaParameter,
-        p_value: Variant,
+        p_value: &Variant,
         physics_spaces: &mut PhysicsSpaces,
         physics_ids: &PhysicsIds,
     ) -> AreaUpdateMode {
@@ -688,7 +691,7 @@ impl RapierArea {
             }
 
             AreaParameter::GRAVITY => {
-                let new_gravity = variant_to_float(&p_value);
+                let new_gravity = variant_to_float(p_value);
                 if new_gravity != self.gravity {
                     self.gravity = new_gravity;
                     if self.gravity_override_mode != AreaSpaceOverrideMode::DISABLED {
@@ -718,7 +721,7 @@ impl RapierArea {
                 }
             }
             AreaParameter::GRAVITY_POINT_UNIT_DISTANCE => {
-                let new_gravity_point_unit_distance = variant_to_float(&p_value);
+                let new_gravity_point_unit_distance = variant_to_float(p_value);
                 if self.gravity_point_unit_distance != new_gravity_point_unit_distance {
                     self.gravity_point_unit_distance = new_gravity_point_unit_distance;
                     if self.gravity_override_mode != AreaSpaceOverrideMode::DISABLED {
@@ -747,7 +750,7 @@ impl RapierArea {
                 }
             }
             AreaParameter::LINEAR_DAMP => {
-                let new_linear_damp = variant_to_float(&p_value);
+                let new_linear_damp = variant_to_float(p_value);
                 if self.linear_damp != new_linear_damp {
                     self.linear_damp = new_linear_damp;
                     if self.linear_damping_override_mode != AreaSpaceOverrideMode::DISABLED {
@@ -776,7 +779,7 @@ impl RapierArea {
                 }
             }
             AreaParameter::ANGULAR_DAMP => {
-                let new_angular_damp = variant_to_float(&p_value);
+                let new_angular_damp = variant_to_float(p_value);
                 if self.angular_damp != new_angular_damp {
                     self.angular_damp = new_angular_damp;
                     if self.angular_damping_override_mode != AreaSpaceOverrideMode::DISABLED {

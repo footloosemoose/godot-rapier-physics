@@ -1,4 +1,7 @@
-use crate::servers::rapier_off_thread::{enter_scope, main_thread_call};
+use crate::servers::rapier_off_thread::{
+    DeferredGodot, current_id, main_thread_call, set_current_id,
+};
+use crate::spaces::rapier_space::RapierSpace;
 use std::collections::BTreeMap;
 
 use godot::classes::CollisionObject2D;
@@ -123,7 +126,7 @@ impl RawImportState {
 }
 struct CachedState {
     state: RawImportState,
-    tag: Variant,
+    tag: DeferredGodot<Variant>,
 }
 #[derive(GodotClass)]
 #[cfg(feature = "dim3")]
@@ -197,7 +200,10 @@ impl StateManager {
     // A method to fetch all the tags in the cache; this lets the user load from cached states at their discretion.
     // The return vector has the same order as the cached states vector.
     fn ordered_cache_tags(&self) -> Vec<Variant> {
-        self.cached_states.iter().map(|s| s.tag.clone()).collect()
+        self.cached_states
+            .iter()
+            .map(|s| (*s.tag).clone())
+            .collect()
     }
 
     #[func]
@@ -240,8 +246,8 @@ impl StateManager {
     // A cached state has a tag associated with it; this tag can be any variant type.
     // Tags are not unique, but are the only way for a user to associate some custom information with their cached state.
     fn cache_state(&mut self, in_space: Rid, tag: Variant) {
-        main_thread_call!(cache_state, in_space);
-        let _scope = enter_scope();
+        let tag = DeferredGodot::variant(tag);
+        main_thread_call!(cache_state);
         if let Some(export_state) = self.fetch_state(in_space) {
             let cached_state = CachedState {
                 state: RawImportState::from_export_state(export_state),
@@ -253,8 +259,7 @@ impl StateManager {
 
     #[func]
     fn load_cached_state(&mut self, in_space: Rid, mut index: i32) -> bool {
-        main_thread_call!(load_cached_state, in_space);
-        let _scope = enter_scope();
+        main_thread_call!(load_cached_state);
         if self.cached_states.is_empty() {
             return false;
         };
@@ -280,8 +285,7 @@ impl StateManager {
     // it outputs a GodotBase64 string. For RustBincode, it exports binary. This is mostly intended for saving states to file,
     // but exporting state to JSON can also be useful for debugging.
     fn export_state(&mut self, in_space: Rid, format: SerializationFormat) -> Variant {
-        main_thread_call!(export_state, in_space);
-        let _scope = enter_scope();
+        main_thread_call!(export_state);
         if let Some(raw_state) = self.fetch_state(in_space) {
             self.serialize_state(raw_state, &format)
         } else {
@@ -317,8 +321,8 @@ impl StateManager {
     #[func]
     // Import any of the allowed variant-type serialized states.
     fn import_state(&mut self, in_space: Rid, load_state: Variant) {
-        main_thread_call!(import_state, in_space);
-        let _scope = enter_scope();
+        let load_state = DeferredGodot::variant(load_state);
+        main_thread_call!(import_state);
         let loaded_state: RawImportState = match load_state.get_type() {
             VariantType::PACKED_BYTE_ARRAY => {
                 let pba = match load_state.try_to::<PackedByteArray>() {
@@ -416,9 +420,9 @@ impl StateManager {
     }
 
     fn load_state_internal(&mut self, space_rid: Rid, mut loaded_state: RawImportState) {
-        let physics_data = physics_data();
+        let data = physics_data();
 
-        let Some(space) = physics_data.spaces.get_mut(&space_rid) else {
+        let Some(space) = data.spaces.get_mut(&space_rid) else {
             godot_error!("Provided RID didn't correspond to a valid space!");
             return;
         };
@@ -440,7 +444,7 @@ impl StateManager {
         let stale_intersections: Vec<ColliderPair>;
         let new_intersections: Vec<ColliderPair>;
         if let Some((stale, new)) = space.get_intersection_deltas(
-            &mut physics_data.physics_engine,
+            &mut data.physics_engine,
             &loaded_state.rapier_space.world.narrow_phase,
         ) {
             stale_intersections = stale;
@@ -451,14 +455,18 @@ impl StateManager {
         }
         // 2) Close the stale intersections for our areas.
         // Is there a better way to iterate through the areas of this specific space?
-        for (_, collision_object) in physics_data.collision_objects.iter_mut() {
+        for (_, collision_object) in data.collision_objects.iter_mut() {
             if collision_object.get_base().get_space_id() == space.get_state().get_id()
                 && let Some(area) = collision_object.get_mut_area()
             {
                 area.close_stale_contacts(space, &stale_intersections);
             }
         }
-        space.flush();
+        // A callback can create objects while the restore is in progress. Keep their IDs
+        // above the incoming snapshot's range until the restored objects are installed.
+        let restored_id = loaded_state.physics_server_id as u64;
+        set_current_id(current_id().max(restored_id));
+        RapierSpace::flush(&space_rid);
 
         // 3) Load the physics objects of the space
         // This has to be done before reloading the space. When importing from different scenes, the space could change it's id, but the in_space field of the physics objects is only updated in 5). This assumes, that when loading the physics information for a space, the objects in the space dont change the space they are living in.
@@ -474,14 +482,18 @@ impl StateManager {
         // the enum size down; as such we need to box up the raw state before we can pass it to methods expecting an ObjectImportState.
         let space_state = ObjectImportState::Space(Box::new(loaded_state.rapier_space));
 
-        remove_id_rid(space.get_state().get_id(), &mut physics_data.ids);
-        space.import_state(&mut physics_data.physics_engine, space_state);
-        insert_id_rid(space.get_state().get_id(), space_rid, &mut physics_data.ids);
+        let data = physics_data();
+        let Some(space) = data.spaces.get_mut(&space_rid) else {
+            return;
+        };
+        remove_id_rid(space.get_state().get_id(), &mut data.ids);
+        space.import_state(&mut data.physics_engine, space_state);
+        insert_id_rid(space.get_state().get_id(), space_rid, &mut data.ids);
 
         // Zero-step to update our contact graphs. Then flush to broadcast any relevant event signals.
         // NOTE: This has been commented out to avoid incrementing the physics state's internal tick counter. This has been done to try to address bugs in determinism after state load.
         //RapierPhysicsServer::space_step(space_rid, 0.0);
-        space.flush();
+        RapierSpace::flush(&space_rid);
 
         // 5) Now we start loading all the objects' states.
         // We can do this by first iterating through all the physics objects in the scene tree; whenever we find an object
@@ -584,13 +596,17 @@ impl StateManager {
             }
         }
         // Reinsert the space id as it could have been removed again by a body that had the same id previously.
-        insert_id_rid(space.get_state().get_id(), space_rid, &mut physics_data.ids);
+        let data = physics_data();
+        let Some(space) = data.spaces.get_mut(&space_rid) else {
+            return;
+        };
+        insert_id_rid(space.get_state().get_id(), space_rid, &mut data.ids);
         // 6) Open the new intersections for our areas, and re-register bodies for state sync.
         // Importing the space cleared the state query list, and the physics step that would
         // otherwise repopulate it (via after_step) is skipped during load. Without re-adding the
         // bodies here, the final flush dispatches no state-sync callbacks and the Godot nodes are
         // never moved to their imported transforms.
-        for (_, collision_object) in physics_data.collision_objects.iter_mut() {
+        for (_, collision_object) in data.collision_objects.iter_mut() {
             if collision_object.get_base().get_space_id() != space.get_state().get_id() {
                 continue;
             }
@@ -604,13 +620,15 @@ impl StateManager {
                     .body_add_to_state_query_list(body.get_base().get_id());
             }
         }
-        // Flush space queries one last time, to emit the newly opened events and sync body states.
-        space.flush();
-        RapierPhysicsServer::set_global_id(loaded_state.physics_server_id);
+        // Include objects created by the earlier callbacks, then let the final callbacks
+        // allocate from the restored counter without rewinding it underneath them.
+        let highest_live_id = data.ids.keys().copied().max().unwrap_or(0);
+        set_current_id(restored_id.max(highest_live_id));
+        RapierSpace::flush(&space_rid);
     }
 
-    // The caller keeps a scope open until these borrowed states have been serialized or copied.
-    // While they are live, queued server work could invalidate references into the physics maps.
+    // Callers drain before collecting these references. The internal snapshot readers leave the
+    // queue alone while the references are being collected and serialized.
     fn fetch_state<'a>(&'a self, in_space: Rid) -> Option<RawExportState<'a>> {
         if let Some(root_node) = &self.root_node {
             let root_nodepath = root_node.get_path().to_string();

@@ -1,4 +1,3 @@
-use godot::classes::ProjectSettings;
 #[cfg(feature = "dim2")]
 use godot::classes::physics_server_2d::*;
 #[cfg(feature = "dim3")]
@@ -120,19 +119,15 @@ impl RapierCollisionObjectBase {
         if collision_object_type == CollisionObjectType::Area {
             mode = BodyMode::STATIC;
         }
-        let project_settings = ProjectSettings::singleton();
-        let activation_angular_threshold = project_settings
-            .get_setting_with_override(SLEEP_THRESHOLD_ANGULAR)
+        let activation_angular_threshold = RapierProjectSettings::read(SLEEP_THRESHOLD_ANGULAR)
             .try_to()
             .unwrap_or_default();
         let length_unit = RapierProjectSettings::get_length_unit();
-        let mut activation_linear_threshold = project_settings
-            .get_setting_with_override(SLEEP_THRESHOLD_LINEAR)
+        let mut activation_linear_threshold = RapierProjectSettings::read(SLEEP_THRESHOLD_LINEAR)
             .try_to()
             .unwrap_or_default();
         activation_linear_threshold /= length_unit;
-        let activation_time_until_sleep = project_settings
-            .get_setting_with_override(TIME_BEFORE_SLEEP)
+        let activation_time_until_sleep = RapierProjectSettings::read(TIME_BEFORE_SLEEP)
             .try_to()
             .unwrap_or_default();
         Self {

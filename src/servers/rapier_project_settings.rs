@@ -1,3 +1,4 @@
+use super::rapier_off_thread::DeferredGodot;
 use godot::classes::*;
 use godot::prelude::*;
 use godot::register::info::PropertyHint;
@@ -189,8 +190,7 @@ pub fn motion_settings() -> &'static MotionSettings {
                 QUERY_MAX_SHAPE_CAST_RESULTS,
             )
             .max(1) as usize,
-            point_query_honors_pickable: ProjectSettings::singleton()
-                .get_setting_with_override(QUERY_POINT_HONORS_PICKABLE)
+            point_query_honors_pickable: RapierProjectSettings::read(QUERY_POINT_HONORS_PICKABLE)
                 .try_to()
                 .unwrap_or(true),
             shape_scale_subdivisions: RapierProjectSettings::get_setting_int(
@@ -390,15 +390,16 @@ impl RapierProjectSettings {
         );
     }
 
+    pub(crate) fn read(setting: &str) -> DeferredGodot<Variant> {
+        DeferredGodot::variant(ProjectSettings::singleton().get_setting_with_override(setting))
+    }
+
     fn get_setting_int(p_setting: &str) -> i64 {
-        let project_settings = ProjectSettings::singleton();
-        let setting_value = project_settings.get_setting_with_override(p_setting);
-        setting_value.to::<i64>()
+        Self::read(p_setting).to::<i64>()
     }
 
     fn get_setting_double(p_setting: &str) -> f64 {
-        let project_settings = ProjectSettings::singleton();
-        let setting_value = project_settings.get_setting_with_override(p_setting);
+        let setting_value = Self::read(p_setting);
         // A value written as an integer -- from override.cfg, or `set_setting(name, 0)` --
         // arrives as an Int variant that a strict float conversion does not survive. Callers
         // use these as thresholds, where a garbage read silently disables the behaviour the
@@ -475,22 +476,15 @@ impl RapierProjectSettings {
 
     #[cfg(feature = "dim2")]
     pub fn get_oriented_concave_polyline() -> bool {
-        let project_settings = ProjectSettings::singleton();
-        project_settings
-            .get_setting_with_override(ORIENTED_CONCAVE_POLYLINE)
-            .to::<bool>()
+        Self::read(ORIENTED_CONCAVE_POLYLINE).to::<bool>()
     }
 
     /// Whether Godot runs the physics server on its own thread. Read once: Godot decides this
     /// at startup, when it either wraps the server in a command queue or calls it inline.
     pub fn is_run_on_separate_thread() -> bool {
         static ON_SEPARATE_THREAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON_SEPARATE_THREAD.get_or_init(|| {
-            ProjectSettings::singleton()
-                .get_setting_with_override(RUN_ON_SEPARATE_THREAD)
-                .try_to()
-                .unwrap_or(false)
-        })
+        *ON_SEPARATE_THREAD
+            .get_or_init(|| Self::read(RUN_ON_SEPARATE_THREAD).try_to().unwrap_or(false))
     }
 
     /// The setting defaults to zero, which uses the machine's performance core count: a fixed

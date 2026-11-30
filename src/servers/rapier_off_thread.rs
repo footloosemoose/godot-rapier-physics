@@ -5,6 +5,7 @@
 //! Shape getters use plain data in a mirror so resource loaders can read their own writes.
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::ops::Deref;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -13,14 +14,19 @@ use godot::classes::physics_server_2d::ShapeType;
 #[cfg(feature = "dim3")]
 use godot::classes::physics_server_3d::ShapeType;
 use godot::prelude::*;
-use hashbrown::{HashMap, HashSet};
+use hashbrown::HashMap;
 
 use super::rapier_physics_server_impl::{RapierPhysicsServerImpl, create_shape_now};
 
 thread_local! {
     /// 0 = not known yet, 1 = another thread, 2 = the main thread.
     static ON_MAIN: Cell<u8> = const { Cell::new(0) };
-    static DEPTH: Cell<usize> = const { Cell::new(0) };
+    static CALL_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static REPLAYING: Cell<bool> = const { Cell::new(false) };
+    static FLUSHING_SPACES: RefCell<Vec<Rid>> = const { RefCell::new(Vec::new()) };
+    static RELEASES: RefCell<Releases> = const { RefCell::new(Releases {
+        values: Vec::new(), scheduled: false, closing: false,
+    }) };
 }
 
 /// Whether this is Godot's main thread (cached per thread: `physics_data()` asks on every call).
@@ -196,6 +202,7 @@ impl PlainData {
 struct Mirror {
     shape_type: ShapeType,
     data: Option<PlainData>,
+    pending_data_writes: usize,
 }
 
 type Command = Box<dyn FnOnce(&mut RapierPhysicsServerImpl) + Send>;
@@ -203,8 +210,6 @@ type Command = Box<dyn FnOnce(&mut RapierPhysicsServerImpl) + Send>;
 #[derive(Default)]
 struct OffThread {
     commands: VecDeque<Command>,
-    pending_creates: HashSet<Rid>,
-    queued_writes: HashSet<Rid>,
     mirror: HashMap<Rid, Mirror>,
     closed: bool,
 }
@@ -220,12 +225,178 @@ fn with_state<R>(f: impl FnOnce(&mut OffThread) -> R) -> R {
 }
 
 impl OffThread {
-    fn push(&mut self, rids: &[Rid], command: Command) {
-        self.queued_writes
-            .extend(rids.iter().copied().filter(|rid| rid.is_valid()));
+    fn push(&mut self, command: Command) {
         self.commands.push_back(command);
         HAS_COMMANDS.store(true, Ordering::Release);
     }
+}
+
+/// Holds a Godot value whose last reference may run a script destructor. The physics
+/// implementation must release it after Godot gives up its borrow of the server.
+#[derive(Debug)]
+pub(crate) struct DeferredGodot<T: 'static> {
+    value: Option<T>,
+    defer: bool,
+}
+
+impl<T> DeferredGodot<T> {
+    pub(crate) fn new(value: T) -> Self {
+        Self {
+            value: Some(value),
+            defer: true,
+        }
+    }
+}
+
+impl DeferredGodot<Variant> {
+    pub(crate) fn variant(value: Variant) -> Self {
+        let defer = matches!(
+            value.get_type(),
+            VariantType::OBJECT
+                | VariantType::CALLABLE
+                | VariantType::ARRAY
+                | VariantType::DICTIONARY
+        );
+        Self {
+            value: Some(value),
+            defer,
+        }
+    }
+}
+
+impl<T> Deref for DeferredGodot<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.value.as_ref().unwrap()
+    }
+}
+
+impl<T> Drop for DeferredGodot<T> {
+    fn drop(&mut self) {
+        // A rejected off-thread call still owns its argument on the caller's thread.
+        if self.defer && on_main_thread() {
+            let value = self.value.take().unwrap();
+            defer_release(move || drop(value));
+        }
+    }
+}
+
+struct Releases {
+    values: Vec<Box<dyn FnOnce()>>,
+    scheduled: bool,
+    closing: bool,
+}
+
+pub(crate) fn defer_release(release: impl FnOnce() + 'static) {
+    RELEASES.with_borrow_mut(|releases| releases.values.push(Box::new(release)));
+    schedule_releases();
+}
+
+fn schedule_releases() {
+    if CALL_DEPTH.get() != 0 {
+        return;
+    }
+    let schedule = RELEASES.with_borrow_mut(|releases| {
+        if releases.values.is_empty() || releases.scheduled || releases.closing {
+            return false;
+        }
+        releases.scheduled = true;
+        true
+    });
+    if schedule {
+        if let Some(mut server) = super::try_rapier_physics_server() {
+            // The queued call only carries the instance ID. If finish releases its values
+            // and Godot deletes the server, the message queue skips the missing target.
+            server.call_deferred("_release_deferred_physics_values", &[]);
+        } else {
+            // With another engine selected there is no Rapier server borrow to wait for.
+            release_pending();
+        }
+    }
+}
+
+pub(super) fn release_deferred() {
+    if !on_main_thread() {
+        return;
+    }
+    if CALL_DEPTH.get() == 0 {
+        release_pending();
+    } else {
+        // ResourceLoader can pump the message queue from a physics callback. This
+        // consumes the wakeup. The outermost call schedules it again when it exits.
+        RELEASES.with_borrow_mut(|releases| releases.scheduled = false);
+    }
+}
+
+pub(crate) struct ServerCall;
+impl Drop for ServerCall {
+    fn drop(&mut self) {
+        CALL_DEPTH.set(CALL_DEPTH.get() - 1);
+        schedule_releases();
+    }
+}
+
+pub(crate) fn enter_call() -> Option<ServerCall> {
+    if on_main_thread() {
+        CALL_DEPTH.set(CALL_DEPTH.get() + 1);
+        Some(ServerCall)
+    } else {
+        None
+    }
+}
+
+pub(super) fn begin_server_call(server: &RefCell<RapierPhysicsServerImpl>) -> Option<ServerCall> {
+    let call = enter_call();
+    drain(server);
+    call
+}
+
+pub(super) fn release_pending() {
+    loop {
+        let values = RELEASES.with_borrow_mut(|releases| {
+            if releases.values.is_empty() {
+                releases.scheduled = false;
+            }
+            std::mem::take(&mut releases.values)
+        });
+        if values.is_empty() {
+            return;
+        }
+        // Destructors may call back into the server and add values to the release list.
+        for release in values {
+            release();
+        }
+    }
+}
+
+pub(super) fn release_owned_values() {
+    use crate::bodies::rapier_collision_object::IRapierCollisionObject;
+
+    let data = super::rapier_physics_singleton::physics_data();
+    for object in data.collision_objects.values_mut() {
+        if let Some(body) = object.get_mut_body() {
+            body.release_callbacks();
+            body.release_direct_state();
+        } else if let Some(area) = object.get_mut_area() {
+            area.monitor_callback = None;
+            area.area_monitor_callback = None;
+        }
+    }
+    for space in data.spaces.values_mut() {
+        space.release_direct_state();
+    }
+    for fluid in data.fluids.values_mut() {
+        fluid.release_effects();
+    }
+}
+
+pub(super) fn close_releases() {
+    RELEASES.with_borrow_mut(|releases| releases.closing = true);
+}
+
+pub(crate) fn releases_closing() -> bool {
+    RELEASES.with_borrow(|releases| releases.closing)
 }
 
 /// Only owned Godot arguments to queued calls use this. With experimental-threads, the
@@ -233,7 +404,7 @@ impl OffThread {
 /// As with Godot's own server queue, the caller must supply payloads valid for use and destruction
 /// on the server thread. For Rust callbacks that means Callable::from_sync_fn (or RustCallable).
 /// We only move the handle in transit and unwrap or drop it on the main thread.
-pub(super) struct SendBox<T>(Option<T>);
+pub(super) struct SendBox<T: 'static>(Option<T>);
 
 // SAFETY: callers pass owned Godot arguments allowed across the server boundary described above.
 // The private field is only used or destroyed once the handle reaches the main thread.
@@ -260,17 +431,17 @@ impl<T> Drop for SendBox<T> {
                 std::mem::forget(value);
                 panic!("A queued physics argument was dropped off the main thread");
             }
-            drop(value);
+            defer_release(move || drop(value));
         }
     }
 }
 
-pub(super) fn enqueue(rids: &[Rid], make: impl FnOnce() -> Command) {
+pub(super) fn enqueue(make: impl FnOnce() -> Command) {
     // If shutdown has started, drop the original arguments outside the lock, on the caller.
     let mut make = Some(make);
     with_state(|state| {
         if !state.closed {
-            state.push(rids, make.take().unwrap()());
+            state.push(make.take().unwrap()());
         }
     });
 }
@@ -280,11 +451,15 @@ pub(super) fn create(
     shape: Option<ShapeKind>,
     create_with_rid: impl FnOnce(&mut RapierPhysicsServerImpl, Rid) + Send + 'static,
 ) -> Rid {
-    drain(server);
+    let _call = begin_server_call(server);
+    if on_main_thread() && releases_closing() {
+        return Rid::Invalid;
+    }
     let rid = godot::global::rid_from_int64(godot::global::rid_allocate_id());
     let mirror = shape.map(|kind| Mirror {
         shape_type: kind.shape_type(),
         data: None,
+        pending_data_writes: 0,
     });
     if on_main_thread() {
         create_with_rid(&mut server.borrow_mut(), rid);
@@ -297,17 +472,10 @@ pub(super) fn create(
         if state.closed {
             return Rid::Invalid;
         }
-        state.pending_creates.insert(rid);
         if let Some(mirror) = mirror {
             state.mirror.insert(rid, mirror);
         }
-        state.push(
-            &[],
-            Box::new(move |server| {
-                create_with_rid(server, rid);
-                with_state(|state| state.pending_creates.remove(&rid));
-            }),
-        );
+        state.push(Box::new(move |server| create_with_rid(server, rid)));
         rid
     })
 }
@@ -327,20 +495,34 @@ pub(super) fn queue_shape_data(rid: Rid, data: &Variant) {
         if state.closed {
             return;
         }
-        if let Some(mirror) = state.mirror.get_mut(&rid) {
+        let mirrored = if let Some(mirror) = state.mirror.get_mut(&rid) {
             mirror.data = Some(data.clone());
-        }
-        state.push(
-            &[rid],
-            Box::new(move |server| server.shape_set_data_now(rid, data.to_variant())),
-        );
+            mirror.pending_data_writes += 1;
+            true
+        } else {
+            false
+        };
+        state.push(Box::new(move |server| {
+            if mirrored {
+                with_state(|state| {
+                    if let Some(mirror) = state.mirror.get_mut(&rid) {
+                        mirror.pending_data_writes -= 1;
+                    }
+                });
+            }
+            server.shape_set_data_now(rid, &data.to_variant());
+        }));
     });
 }
 
 pub(super) fn mirror_set_data(rid: Rid, data: &Variant) {
     let plain = PlainData::from_variant(data);
     with_state(|state| {
-        if let Some(mirror) = state.mirror.get_mut(&rid) {
+        // A worker can enqueue after the main call drains. Its data will replay after
+        // this write, so leave the most recent pending data visible to worker readers.
+        if let Some(mirror) = state.mirror.get_mut(&rid)
+            && mirror.pending_data_writes == 0
+        {
             mirror.data = plain;
         }
     });
@@ -369,40 +551,49 @@ pub(super) fn nothing_pending() -> bool {
     !HAS_COMMANDS.load(Ordering::Acquire)
 }
 
-pub(crate) struct CallScope;
-
-pub(crate) fn enter_scope() -> CallScope {
-    DEPTH.with(|depth| depth.set(depth.get() + 1));
-    CallScope
-}
-
-impl Drop for CallScope {
+struct Replay;
+impl Drop for Replay {
     fn drop(&mut self) {
-        DEPTH.with(|depth| depth.set(depth.get() - 1));
+        REPLAYING.set(false);
     }
 }
 
-fn nested() -> bool {
-    DEPTH.with(|depth| depth.get() != 0)
+pub(crate) struct Flush;
+impl Flush {
+    pub(crate) fn begin(space: Rid) -> Option<Self> {
+        FLUSHING_SPACES.with_borrow_mut(|spaces| {
+            if spaces.contains(&space) {
+                return None;
+            }
+            spaces.push(space);
+            Some(Self)
+        })
+    }
+}
+impl Drop for Flush {
+    fn drop(&mut self) {
+        FLUSHING_SPACES.with_borrow_mut(|spaces| spaces.pop());
+    }
 }
 
-pub(super) fn can_drain() -> bool {
-    on_main_thread() && !nested() && !nothing_pending()
+pub(crate) fn flushing_callbacks() -> bool {
+    FLUSHING_SPACES.with_borrow(|spaces| !spaces.is_empty())
+}
+
+fn can_drain() -> bool {
+    on_main_thread() && !REPLAYING.get() && !nothing_pending()
 }
 
 pub(super) fn drain(server: &RefCell<RapierPhysicsServerImpl>) {
     if can_drain() {
-        let _scope = enter_scope();
+        REPLAYING.set(true);
+        let _replay = Replay;
         let mut server = server.borrow_mut();
         while let Some(command) = with_state(|state| {
             let command = state.commands.pop_front();
-            if command.is_none() {
-                state.queued_writes.clear();
-            }
             HAS_COMMANDS.store(!state.commands.is_empty(), Ordering::Release);
             command
         }) {
-            // Run and drop the captured Godot values outside the queue lock.
             command(&mut server);
         }
     }
@@ -418,23 +609,11 @@ pub(crate) fn drain_singleton() {
 
 pub(super) fn open_queue() {
     with_state(|state| state.closed = false);
+    RELEASES.with_borrow_mut(|releases| releases.closing = false);
 }
 
 pub(super) fn close_queue() {
     with_state(|state| state.closed = true);
-}
-
-pub(super) fn should_queue(rids: &[Rid]) -> bool {
-    !on_main_thread()
-        || (nested()
-            && !rids.is_empty()
-            && with_state(|state| {
-                // A nested write must follow a queued create or any queued write touching its RIDs.
-                // Otherwise a clear can run before a queued add, or the shape mirror can go stale.
-                rids.iter().any(|rid| {
-                    state.pending_creates.contains(rid) || state.queued_writes.contains(rid)
-                })
-            }))
 }
 
 pub(crate) fn require_main(call: &str) -> bool {
@@ -445,30 +624,12 @@ pub(crate) fn require_main(call: &str) -> bool {
     true
 }
 
-pub(crate) fn rid_ready(call: &str, rids: &[Rid]) -> bool {
-    rids.is_empty() || rids_ready(call, rids.iter().copied())
-}
-
-pub(super) fn rids_ready(call: &str, rids: impl IntoIterator<Item = Rid>) -> bool {
-    if nested()
-        && with_state(|state| {
-            rids.into_iter()
-                .any(|rid| state.pending_creates.contains(&rid))
-        })
-    {
-        godot_error!("{call}: a Rapier RID's creation is still queued");
-        return false;
-    }
-    true
-}
-
-// Keep each virtual's RID arguments visible where it chooses between queuing and running now.
 macro_rules! server_set {
-    ($this:ident, [$($rid:ident),*], $method:ident($($arg:ident),* $(,)?) $(; $($transfer:ident),+)?) => {{
+    ($this:ident,  $method:ident($($arg:ident),* $(,)?) $(; $($transfer:ident),+)?) => {{
         let implementation = &$this.implementation;
-        $crate::servers::rapier_off_thread::drain(implementation);
-        if $crate::servers::rapier_off_thread::should_queue(&[$($rid),*]) {
-            $crate::servers::rapier_off_thread::enqueue(&[$($rid),*], move || {
+        let _call = $crate::servers::rapier_off_thread::begin_server_call(implementation);
+        if !$crate::servers::rapier_off_thread::on_main_thread() {
+            $crate::servers::rapier_off_thread::enqueue(move || {
                 $(
                     // Godot's server API requires arguments usable on the server thread.
                     $(let $transfer = unsafe { $crate::servers::rapier_off_thread::SendBox::new($transfer) };)+
@@ -487,14 +648,12 @@ pub(super) use server_set;
 
 // Used by main-thread-only static extensions and direct state virtuals.
 macro_rules! main_thread_call {
-    ($call:ident $(, $rid:ident)* $(; $fallback:expr)?) => {
+    ($call:ident $(; $fallback:expr)?) => {
         if !$crate::servers::rapier_off_thread::require_main(stringify!($call)) {
             return $crate::servers::rapier_off_thread::main_thread_call!(@default $($fallback)?);
         }
+        let _call = $crate::servers::rapier_off_thread::enter_call();
         $crate::servers::rapier_off_thread::drain_singleton();
-        if !$crate::servers::rapier_off_thread::rid_ready(stringify!($call), &[$($rid),*]) {
-            return $crate::servers::rapier_off_thread::main_thread_call!(@default $($fallback)?);
-        }
     };
     (@default $fallback:expr) => { $fallback };
     (@default) => { Default::default() };
@@ -502,14 +661,11 @@ macro_rules! main_thread_call {
 pub(crate) use main_thread_call;
 
 macro_rules! server_read {
-    ($this:ident, $call:ident, [$($rid:ident),*] $(, $default:expr)?) => {
+    ($this:ident, $call:ident $(, $default:expr)?) => {
         if !$crate::servers::rapier_off_thread::require_main(stringify!($call)) {
             return server_read!(@default $($default)?);
         }
-        $crate::servers::rapier_off_thread::drain(&$this.implementation);
-        if !$crate::servers::rapier_off_thread::rid_ready(stringify!($call), &[$($rid),*]) {
-            return server_read!(@default $($default)?);
-        }
+        let _call = $crate::servers::rapier_off_thread::begin_server_call(&$this.implementation);
     };
     (@default $default:expr) => { $default };
     (@default) => { Default::default() };
