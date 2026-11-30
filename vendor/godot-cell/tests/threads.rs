@@ -199,3 +199,51 @@ fn many_threads_with_windows_never_alias() {
     let expected: usize = (0..8).map(|t| 2000 + (0..2000).filter(|i| (i + t) % 3 == 0).count()).sum();
     assert_eq!(cell.borrow().unwrap().total, expected);
 }
+
+/// A thread already waiting when a window opens is woken (a lost wakeup left it asleep for the whole window: a deadlock
+/// when the window's owner waits for it). Found by review.
+#[test]
+fn a_waiting_thread_wakes_when_a_window_opens() {
+    let cell = shared(1);
+    let mut outer = cell.borrow_mut().unwrap();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut inner = cell.borrow_mut().unwrap();
+        *inner = 5;
+        drop(inner);
+        tx.send(()).unwrap();
+    });
+    thread::sleep(Duration::from_millis(200)); // the other thread is asleep on the condvar now
+    let window = cell.make_inaccessible(&mut *outer).unwrap();
+    rx.recv_timeout(PATIENCE).expect("the waiting thread never entered the open window");
+    drop(window);
+    assert_eq!(*outer, 5);
+    drop(outer);
+}
+
+/// A window's owner closing it isn't kept out by another thread's stream of short borrows.
+#[test]
+fn closing_a_window_is_not_starved() {
+    let cell = shared(0u64);
+    let stop = Arc::new(AtomicUsize::new(0));
+    let busy = {
+        let stop = stop.clone();
+        thread::spawn(move || {
+            while stop.load(Ordering::SeqCst) == 0 {
+                let mut value = cell.borrow_mut().unwrap();
+                *value += 1;
+            }
+        })
+    };
+    for _ in 0..50 {
+        let mut outer = cell.borrow_mut().unwrap();
+        let window = cell.make_inaccessible(&mut *outer).unwrap();
+        thread::sleep(Duration::from_millis(1));
+        let begin = std::time::Instant::now();
+        drop(window);
+        assert!(begin.elapsed() < Duration::from_millis(500), "closing the window waited {:?}", begin.elapsed());
+        drop(outer);
+    }
+    stop.store(1, Ordering::SeqCst);
+    busy.join().unwrap();
+}

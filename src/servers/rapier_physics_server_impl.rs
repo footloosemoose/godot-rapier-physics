@@ -179,7 +179,7 @@ impl RapierPhysicsServerImpl {
             }
             return;
         }
-        apply_pending_shapes();
+        apply_all_pending_shapes();
         off_thread::mirror_set_data(shape, &data);
         set_shape_data_now(shape, data);
     }
@@ -2598,7 +2598,7 @@ impl RapierPhysicsServerImpl {
     }
 
     pub(super) fn free_off_thread_rids(&mut self) {
-        apply_pending_shapes();
+        apply_all_pending_shapes();
         for rid in off_thread::take_pending_frees() {
             self.free_rid_now(rid);
         }
@@ -2790,10 +2790,22 @@ impl RapierPhysicsServerImpl {
     }
 }
 
-/// Applies the shape creations and data other threads queued (main thread; see rapier_off_thread.rs). Call it before
-/// looking a shape up by RID.
+/// Applies the shape creations and data other threads queued (main thread; see rapier_off_thread.rs), except data for a
+/// shape a body or area already uses, which waits for the step. Call it before looking a shape up by RID.
 pub fn apply_pending_shapes() {
-    off_thread::apply_pending_shapes(create_shape_now, set_shape_data_now);
+    off_thread::apply_pending_shapes(false, create_shape_now, set_shape_data_now, shape_in_use);
+}
+
+/// All the queued shape work, data for shapes in use included: at the step, and before the main thread sets a shape's data.
+pub fn apply_all_pending_shapes() {
+    off_thread::apply_pending_shapes(true, create_shape_now, set_shape_data_now, shape_in_use);
+}
+
+fn shape_in_use(rid: Rid) -> bool {
+    physics_data()
+        .shapes
+        .get(&rid)
+        .is_some_and(|shape| !shape.get_base().get_owners().is_empty())
 }
 
 /// Creates a shape (main thread).

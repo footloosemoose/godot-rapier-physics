@@ -276,11 +276,15 @@ pub fn mirror_created(rid: Rid, kind: ShapeKind) {
     });
 }
 
-/// On the main thread: record a shape's new data (None if it can't be copied: other threads then read nil).
+/// On the main thread: record a shape's new data (None if it can't be copied: other threads then read nil). If another
+/// thread queued data for it since, that data is applied after this and is what the mirror keeps.
 pub fn mirror_set_data(rid: Rid, data: &Variant) {
     let plain = PlainData::from_variant(data);
     with_state(|state| {
-        if let Some(mirror) = state.mirror.get_mut(&rid) {
+        let queued_since = state.shapes.iter().any(|op| matches!(op, Pending::SetData(id, _) if *id == rid));
+        if let Some(mirror) = state.mirror.get_mut(&rid)
+            && !queued_since
+        {
             mirror.data = plain;
         }
     });
@@ -306,9 +310,16 @@ pub fn mirrored_data(rid: Rid) -> Variant {
 }
 
 /// On the main thread: the queued shape creations and data, in order. `create` makes a shape; `set_data` gives one data.
-/// Cheap when nothing is queued. Call it before any lookup of a shape by RID.
-pub fn apply_pending_shapes(mut create: impl FnMut(Rid, ShapeKind), mut set_data: impl FnMut(Rid, Variant)) {
-    if !SHAPES_PENDING.load(Ordering::Acquire) {
+/// Unless `all`, data for a shape something already uses (`in_use`) stays queued for the step, with any later data for it:
+/// applying it tells its owners, which a query from inside a physics callback mustn't do mid-flush. Cheap when nothing is
+/// queued; does nothing off the main thread. Call it before any lookup of a shape by RID.
+pub fn apply_pending_shapes(
+    all: bool,
+    mut create: impl FnMut(Rid, ShapeKind),
+    mut set_data: impl FnMut(Rid, Variant),
+    in_use: impl Fn(Rid) -> bool,
+) {
+    if !on_main_thread() || !SHAPES_PENDING.load(Ordering::Acquire) {
         return;
     }
     let pending = with_state(|state| {
@@ -316,11 +327,27 @@ pub fn apply_pending_shapes(mut create: impl FnMut(Rid, ShapeKind), mut set_data
         SHAPES_PENDING.store(false, Ordering::Release);
         std::mem::take(&mut state.shapes)
     });
+    let mut kept = Vec::new();
     for op in pending {
         match op {
             Pending::Create(rid, kind) => create(rid, kind),
-            Pending::SetData(rid, data) => set_data(rid, data.to_variant()),
+            Pending::SetData(rid, data) => {
+                let held = kept.iter().any(|op| matches!(op, Pending::SetData(id, _) if *id == rid));
+                if !all && (held || in_use(rid)) {
+                    kept.push(Pending::SetData(rid, data));
+                } else {
+                    set_data(rid, data.to_variant());
+                }
+            }
         }
+    }
+    if !kept.is_empty() {
+        with_state(|state| {
+            // Ahead of anything queued meanwhile, which came later.
+            kept.append(&mut state.shapes);
+            state.shapes = kept;
+            SHAPES_PENDING.store(true, Ordering::Release);
+        });
     }
 }
 

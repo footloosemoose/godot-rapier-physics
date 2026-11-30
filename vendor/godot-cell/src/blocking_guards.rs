@@ -163,8 +163,14 @@ impl<T> Drop for InaccessibleGuardBlocking<'_, T> {
 
         // Wait for borrows other threads took inside this window. A borrow of this thread's own still open here is a bug
         // in the caller, which the inner guard reports as before (waiting for it would never end).
-        while !self.inner.can_drop() && tracker.others_above(self.thread, self.level) {
-            tracker = self.changed.wait(tracker).unwrap();
+        if !self.inner.can_drop() && tracker.others_above(self.thread, self.level) {
+            tracker.closing.push(self.thread);
+            while !self.inner.can_drop() && tracker.others_above(self.thread, self.level) {
+                tracker = self.changed.wait(tracker).unwrap();
+            }
+            if let Some(index) = tracker.closing.iter().position(|id| *id == self.thread) {
+                tracker.closing.swap_remove(index);
+            }
         }
 
         // SAFETY: guard is dropped exactly once, here, while state is guarded by `tracker` preventing access from any other thread.

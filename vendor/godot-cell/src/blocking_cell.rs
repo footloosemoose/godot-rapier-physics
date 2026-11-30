@@ -57,7 +57,9 @@ impl<T> GdCellBlocking<T> {
         let me = thread::current().id();
         let mut tracker = self.tracker.lock().unwrap();
 
-        while self.inner.as_ref().has_accessible_mut() && tracker.top_mut_owner() != Some(me) {
+        while (self.inner.as_ref().has_accessible_mut() && tracker.top_mut_owner() != Some(me))
+            || tracker.yields_to_closing(me)
+        {
             tracker = self.changed.wait(tracker).unwrap();
         }
 
@@ -86,7 +88,7 @@ impl<T> GdCellBlocking<T> {
             if tracker.shared_by(me) > 0 || (accessible && tracker.top_mut_owner() == Some(me)) {
                 break;
             }
-            if !accessible && tracker.shared_by_others(me) == 0 {
+            if !accessible && tracker.shared_by_others(me) == 0 && !tracker.yields_to_closing(me) {
                 break;
             }
             tracker = self.changed.wait(tracker).unwrap();
@@ -119,6 +121,9 @@ impl<T> GdCellBlocking<T> {
         let tracker = self.tracker.lock().unwrap();
         let level = tracker.mut_owners.len();
         let inner = self.inner.as_ref().make_inaccessible(current_ref)?;
+        // The cell is open now: wake threads already waiting for it (else one could sleep through the whole window, while
+        // this thread waits for it: the deadlock the window exists to avoid).
+        self.changed.notify_all();
         drop(tracker);
 
         Ok(InaccessibleGuardBlocking::new(
@@ -158,6 +163,8 @@ pub(crate) struct ThreadTracker {
     pub(crate) mut_owners: Vec<ThreadId>,
     /// Shared borrows per thread.
     shared: Vec<(ThreadId, usize)>,
+    /// Threads waiting to close a window (dropping an inaccessible guard).
+    pub(crate) closing: Vec<ThreadId>,
 }
 
 impl ThreadTracker {
@@ -183,6 +190,12 @@ impl ThreadTracker {
     /// `true` if another thread holds a mutable borrow taken after the first `level` ones, or any shared borrow.
     pub(crate) fn others_above(&self, thread: ThreadId, level: usize) -> bool {
         self.mut_owners.iter().skip(level).any(|id| *id != thread) || self.shared_by_others(thread) > 0
+    }
+
+    /// `true` if `thread` holds no borrow and another thread is waiting to close its window: a new borrow waits, so a
+    /// stream of short borrows from other threads can't keep the window's owner out.
+    pub(crate) fn yields_to_closing(&self, thread: ThreadId) -> bool {
+        self.closing.iter().any(|id| *id != thread) && !self.mut_owners.contains(&thread) && self.shared_by(thread) == 0
     }
 
     fn add_shared(&mut self, thread: ThreadId) {
