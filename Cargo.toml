@@ -83,3 +83,4 @@ license-file = "LICENSE"
 [patch.crates-io]
 # godot-cell 0.5.5 with the blocking cell fixed for threads (vendor/godot-cell/src/blocking_cell.rs explains).
 godot-cell = { path = "vendor/godot-cell" }
+parry2d = { path = "vendor/parry2d" }
