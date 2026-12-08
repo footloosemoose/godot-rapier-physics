@@ -1,4 +1,6 @@
 use crate::math::{Pose, Vector};
+#[cfg(feature = "dim2")]
+use crate::shape::PolygonalFeature;
 
 // NOTE: the 'static requirement is only needed for the following impl to work:
 //       impl<'a> TypedCompositeShape for dyn CompositeShape
@@ -20,6 +22,18 @@ pub trait NormalConstraints: 'static {
     /// If this method returns `false` then the contacts associated to that normal should be
     /// considered invalid and be ignored by the collision-detection pipeline.
     fn project_local_normal_mut(&self, normal: &mut Vector) -> bool;
+
+    /// Returns the exterior feature at a support-map witness and its corrected normal.
+    ///
+    /// A normal constraint without boundary geometry cannot validate a witness.
+    #[cfg(feature = "dim2")]
+    fn project_witness_feature(
+        &self,
+        _point: Vector,
+        _normal: Vector,
+    ) -> Option<(Vector, PolygonalFeature)> {
+        None
+    }
     /// Corrects or discards the specified normal (assumed to be unit-sized) based on the constraints
     /// encoded by `Self`.
     ///

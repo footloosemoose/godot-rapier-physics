@@ -5,7 +5,7 @@ use crate::shape::{PackedFeatureId, Segment};
 
 /// A polygonal feature representing the local polygonal approximation of
 /// a vertex, or face, of a convex shape.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct PolygonalFeature {
     /// Up to two vertices forming this polygonal feature.
     pub vertices: [Vector; 2],

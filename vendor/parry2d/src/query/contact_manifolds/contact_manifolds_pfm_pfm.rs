@@ -83,23 +83,49 @@ pub fn contact_manifold_pfm_pfm<'a, ManifoldData, ContactData, S1, S2>(
             let mut local_n2 = pos12.rotation.inverse() * -dir;
             let dist = (p2_1 - p1).dot(local_n1);
 
-            if !(normal_constraints1, normal_constraints2).project_local_normals(
+            // Nearly parallel polygon faces can score identically by normal alone. If the
+            // compound recognizes the GJK witness, clip the actual exterior edge it belongs to.
+            #[cfg(feature = "dim2")]
+            let witness = exterior_witness_features(
                 pos12,
-                &mut local_n1,
-                &mut local_n2,
-            ) {
-                // The contact got completely discarded by the normal correction.
-                return;
-            }
-
-            let mut feature1 = PolygonalFeature::default();
-            let mut feature2 = PolygonalFeature::default();
-            pfm1.local_support_feature_toward(local_n1, p1, &mut feature1);
-            pfm2.local_support_feature_toward(
-                local_n2,
-                pos12.inverse_transform_point(p2_1),
-                &mut feature2,
+                normal_constraints1,
+                normal_constraints2,
+                p1,
+                p2_1,
+                dir,
             );
+            #[cfg(not(feature = "dim2"))]
+            let witness: Option<WitnessFeatures> = None;
+            let verified_witness = witness.is_some();
+            let (edge1, edge2) = if let Some(witness) = witness {
+                local_n1 = witness.normal1;
+                local_n2 = witness.normal2;
+                (witness.feature1, witness.feature2)
+            } else {
+                if !(normal_constraints1, normal_constraints2).project_local_normals(
+                    pos12,
+                    &mut local_n1,
+                    &mut local_n2,
+                ) {
+                    return;
+                }
+                (None, None)
+            };
+
+            let feature1 = edge1.unwrap_or_else(|| {
+                let mut feature = PolygonalFeature::default();
+                pfm1.local_support_feature_toward(local_n1, p1, &mut feature);
+                feature
+            });
+            let feature2 = edge2.unwrap_or_else(|| {
+                let mut feature = PolygonalFeature::default();
+                pfm2.local_support_feature_toward(
+                    local_n2,
+                    pos12.inverse_transform_point(p2_1),
+                    &mut feature,
+                );
+                feature
+            });
 
             PolygonalFeature::contacts(
                 pos12,
@@ -113,8 +139,7 @@ pub fn contact_manifold_pfm_pfm<'a, ManifoldData, ContactData, S1, S2>(
             );
 
             if (cfg!(feature = "dim3") || cfg!(feature = "dim2") && manifold.points.is_empty())
-                // If normal constraints changed the GJK direction, it is no longer valid so we cant use it for this additional contact.
-                && local_n1 == dir
+                && (local_n1 == dir || verified_witness)
             {
                 let contact = TrackedContact::new(
                     p1,
@@ -162,4 +187,63 @@ pub fn contact_manifold_pfm_pfm<'a, ManifoldData, ContactData, S1, S2>(
 
     // Transfer impulses.
     manifold.match_contacts(&old_manifold_points);
+}
+
+struct WitnessFeatures {
+    normal1: Vector,
+    normal2: Vector,
+    feature1: Option<PolygonalFeature>,
+    feature2: Option<PolygonalFeature>,
+}
+
+#[cfg(feature = "dim2")]
+fn exterior_witness_features(
+    pos12: &Pose,
+    constraints1: Option<&dyn NormalConstraints>,
+    constraints2: Option<&dyn NormalConstraints>,
+    p1: Vector,
+    p2_1: Vector,
+    dir: Vector,
+) -> Option<WitnessFeatures> {
+    if constraints1.is_none() && constraints2.is_none() {
+        return None;
+    }
+
+    let p2 = pos12.inverse_transform_point(p2_1);
+    let into_shape2 = pos12.rotation.inverse();
+    let witness = if let Some(constraint) = constraints1 {
+        let (normal1, feature1) = constraint.project_witness_feature(p1, dir)?;
+        let normal2 = into_shape2 * -normal1;
+        let feature2 = if let Some(constraint) = constraints2 {
+            let (corrected, feature) = constraint.project_witness_feature(p2, normal2)?;
+            if (corrected - normal2).length() > 4.0 * Real::EPSILON {
+                return None;
+            }
+            Some(feature)
+        } else {
+            None
+        };
+        WitnessFeatures {
+            normal1,
+            normal2,
+            feature1: Some(feature1),
+            feature2,
+        }
+    } else {
+        let (normal2, feature2) = constraints2?.project_witness_feature(p2, into_shape2 * -dir)?;
+        WitnessFeatures {
+            normal1: pos12.rotation * -normal2,
+            normal2,
+            feature1: None,
+            feature2: Some(feature2),
+        }
+    };
+
+    // The selected normal must still line up with the original anchors. Budget for roundoff in
+    // both frames, including a part far from the body's origin.
+    let scale = p1.abs().max(p2_1.abs()).max(p2.abs()).max_element();
+    let offset = p2_1 - p1;
+    let tangential = offset - witness.normal1 * offset.dot(witness.normal1);
+    (witness.normal1.dot(dir) > 0.0 && tangential.length() <= 4.0 * Real::EPSILON * scale)
+        .then_some(witness)
 }

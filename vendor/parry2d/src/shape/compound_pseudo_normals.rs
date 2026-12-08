@@ -2,6 +2,8 @@ use crate::math::{Real, Vector};
 
 #[cfg(feature = "alloc")]
 use crate::query::details::NormalConstraints;
+#[cfg(all(feature = "alloc", feature = "dim2"))]
+use crate::shape::PolygonalFeature;
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
@@ -27,6 +29,9 @@ pub struct CompoundEdgeCone {
     pub clockwise_limit: Vector,
     /// How far the cone reaches at the edge's counter-clockwise end.
     pub counter_clockwise_limit: Vector,
+    /// The corresponding convex polygon clipping edge in the part's frame.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) feature: Option<PolygonalFeature>,
 }
 
 #[cfg(all(feature = "alloc", feature = "dim2"))]
@@ -35,6 +40,36 @@ impl CompoundEdgeCone {
         dir.dot(self.face) > 0.0
             && !turns_clockwise(self.clockwise_limit, dir)
             && !turns_clockwise(dir, self.counter_clockwise_limit)
+    }
+
+    /// Projects a witness in the interior of this exterior edge into its normal cone.
+    fn project_witness(&self, point: Vector, dir: Vector) -> Option<(Vector, PolygonalFeature)> {
+        let feature = self.feature?;
+        let [a, b] = feature.vertices;
+        let edge = b - a;
+        let length = edge.length();
+        if length == 0.0 || dir.dot(self.face) <= 0.0 {
+            return None;
+        }
+
+        let tangent = edge / length;
+        let offset = point - a;
+        let along = tangent.dot(offset);
+        // Allow roundoff from the support query and the part's local transform.
+        let tolerance = 4.0 * Real::EPSILON * a.abs().max(b.abs()).max(point.abs()).max_element();
+        if along < -tolerance
+            || along > length + tolerance
+            || (offset - tangent * along).length() > tolerance
+        {
+            return None;
+        }
+
+        let normal = self.clamped(dir);
+        // At an endpoint, the raw witness direction must itself fit the exterior cone.
+        // A cut and a surface share an endpoint but do not share a normal.
+        (along > tolerance && along < length - tolerance
+            || (normal - dir).length() <= 4.0 * Real::EPSILON)
+            .then_some((normal, feature))
     }
 
     /// The direction in this cone closest to `dir`.
@@ -70,6 +105,16 @@ pub struct CompoundPseudoNormals {
 
 #[cfg(all(feature = "alloc", feature = "dim2"))]
 impl NormalConstraints for CompoundPseudoNormals {
+    fn project_witness_feature(
+        &self,
+        point: Vector,
+        dir: Vector,
+    ) -> Option<(Vector, PolygonalFeature)> {
+        self.boundary_edges
+            .iter()
+            .find_map(|edge| edge.project_witness(point, dir))
+    }
+
     /// Projects `dir` onto the closest direction the part's outline can face.
     ///
     /// Returns `false` when nothing faces that way, so a contact reached from inside the union is
@@ -172,6 +217,7 @@ mod test {
             face,
             clockwise_limit: clockwise,
             counter_clockwise_limit: counter_clockwise,
+            feature: None,
         }
     }
 

@@ -554,14 +554,19 @@ impl PolygonalFeatureMap for ConvexPolygon {
             }
         }
 
-        let i1 = best_face;
-        let i2 = (best_face + 1) % self.points.len();
-        *out_feature = PolygonalFeature {
-            vertices: [self.points[i1], self.points[i2]],
-            vids: PackedFeatureId::vertices([i1 as u32 * 2, i2 as u32 * 2]),
-            fid: PackedFeatureId::face(i1 as u32 * 2 + 1),
+        *out_feature = self.edge_feature(best_face);
+    }
+}
+
+impl ConvexPolygon {
+    pub(crate) fn edge_feature(&self, index: usize) -> PolygonalFeature {
+        let next = (index + 1) % self.points.len();
+        PolygonalFeature {
+            vertices: [self.points[index], self.points[next]],
+            vids: PackedFeatureId::vertices([index as u32 * 2, next as u32 * 2]),
+            fid: PackedFeatureId::face(index as u32 * 2 + 1),
             num_vertices: 2,
-        };
+        }
     }
 }
 

@@ -47,6 +47,10 @@ bitflags::bitflags! {
 /// the main way of creating a concave shape from convex parts. Each parts can have its own
 /// delta transformation to shift or rotate it with regard to the other shapes.
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(
+    all(feature = "serde", feature = "dim2"),
+    serde(from = "SerializedCompound")
+)]
 #[derive(Clone, Debug)]
 pub struct Compound {
     shapes: Vec<(Pose, SharedShape)>,
@@ -59,6 +63,39 @@ pub struct Compound {
     /// while [`CompoundFlags::FIX_INTERNAL_EDGES`] is unset.
     #[cfg_attr(feature = "serde", serde(default))]
     pseudo_normals: Option<Vec<Option<CompoundPseudoNormals>>>,
+}
+
+// Exterior features are derived geometry. Keep the JSON and bincode layout of existing snapshots.
+#[cfg(all(feature = "serde", feature = "dim2"))]
+#[derive(Deserialize)]
+#[serde(rename = "Compound")]
+struct SerializedCompound {
+    shapes: Vec<(Pose, SharedShape)>,
+    bvh: Bvh,
+    aabbs: Vec<Aabb>,
+    aabb: Aabb,
+    #[serde(default)]
+    flags: CompoundFlags,
+    #[serde(default)]
+    pseudo_normals: Option<Vec<Option<CompoundPseudoNormals>>>,
+}
+
+#[cfg(all(feature = "serde", feature = "dim2"))]
+impl From<SerializedCompound> for Compound {
+    fn from(data: SerializedCompound) -> Self {
+        let mut compound = Self {
+            shapes: data.shapes,
+            bvh: data.bvh,
+            aabbs: data.aabbs,
+            aabb: data.aabb,
+            flags: data.flags,
+            pseudo_normals: data.pseudo_normals,
+        };
+        if compound.flags.contains(CompoundFlags::FIX_INTERNAL_EDGES) {
+            compound.restore_witness_features();
+        }
+        compound
+    }
 }
 
 impl Compound {
@@ -260,7 +297,7 @@ impl Compound {
     /// The parts' outlines in the compound's frame, wound counter-clockwise. `None` for a part
     /// with no straight sides, which therefore shares none.
     #[cfg(feature = "dim2")]
-    fn part_outlines(&self) -> Vec<Option<Vec<Vector>>> {
+    fn part_outlines(&self) -> Vec<Option<(Vec<Vector>, bool)>> {
         self.shapes
             .iter()
             .map(|(part_pos, part)| {
@@ -278,11 +315,12 @@ impl Compound {
                     .map(|corner| part_pos.transform_point(corner))
                     .collect();
 
-                if signed_area(&outline) < 0.0 {
+                let reversed = signed_area(&outline) < 0.0;
+                if reversed {
                     outline.reverse();
                 }
 
-                Some(outline)
+                Some((outline, reversed))
             })
             .collect()
     }
@@ -300,14 +338,18 @@ impl Compound {
 
         // Weld every part's corners into one vertex numbering, so two parts meeting along an edge
         // key it on the same pair of vertices even though each rounded its own corners.
-        let corners: Vec<Vector> = outlines.iter().flatten().flatten().copied().collect();
+        let corners: Vec<Vector> = outlines
+            .iter()
+            .flatten()
+            .flat_map(|(outline, _)| outline.iter().copied())
+            .collect();
         let welded = weld_corners(&corners, weld_tolerance);
 
         let mut vertex_ids: Vec<Option<Vec<u32>>> = Vec::with_capacity(outlines.len());
         let mut next = 0;
         for outline in &outlines {
             match outline {
-                Some(outline) => {
+                Some((outline, _)) => {
                     vertex_ids.push(Some(welded[next..next + outline.len()].to_vec()));
                     next += outline.len();
                 }
@@ -330,7 +372,7 @@ impl Compound {
             .iter()
             .zip(vertex_ids.iter())
             .map(|(outline, ids)| {
-                let (outline, ids) = (outline.as_ref()?, ids.as_ref()?);
+                let ((outline, _), ids) = (outline.as_ref()?, ids.as_ref()?);
 
                 Some(
                     outline_edges(outline)
@@ -381,13 +423,16 @@ impl Compound {
             .iter()
             .zip(vertex_ids.iter())
             .zip(boundary_normals.iter())
-            .map(|(((part_pos, _), ids), normals)| {
+            .zip(outlines.iter())
+            .map(|((((part_pos, part), ids), normals), outline)| {
+                let (outline, reversed) = outline.as_ref()?;
                 let (ids, normals) = (ids.as_ref()?, normals.as_ref()?);
-
                 let into_part = part_pos.rotation.inverse();
+                let polygon = part.as_convex_polygon();
                 let mut boundary_edges = Vec::new();
 
-                for ((a, b), face) in outline_edge_ids(ids).zip(normals.iter()) {
+                for (index, ((a, b), face)) in outline_edge_ids(ids).zip(normals.iter()).enumerate()
+                {
                     let Some(face) = *face else {
                         continue;
                     };
@@ -420,6 +465,14 @@ impl Compound {
                         face: into_part * face,
                         clockwise_limit: into_part * halfway_to(clockwise),
                         counter_clockwise_limit: into_part * halfway_to(counter_clockwise),
+                        feature: polygon.map(|polygon| {
+                            let index = if *reversed {
+                                (2 * outline.len() - 2 - index) % outline.len()
+                            } else {
+                                index
+                            };
+                            polygon.edge_feature(index)
+                        }),
                     });
                 }
 
@@ -428,6 +481,38 @@ impl Compound {
             .collect();
 
         self.pseudo_normals = Some(pseudo_normals);
+    }
+
+    #[cfg(all(feature = "serde", feature = "dim2"))]
+    fn restore_witness_features(&mut self) {
+        let Some(mut saved) = self.pseudo_normals.take() else {
+            return;
+        };
+        self.compute_pseudo_normals(Self::DEFAULT_WELD_TOLERANCE);
+        if let Some(rebuilt) = self.pseudo_normals.take() {
+            for (saved, rebuilt) in saved.iter_mut().zip(rebuilt) {
+                let (Some(saved), Some(rebuilt)) = (saved, rebuilt) else {
+                    continue;
+                };
+                // The fork uses the default weld. An old snapshot with a different weld may
+                // encode a different boundary. Leave its constraints in place and only attach
+                // features when the rebuilt part has exactly the same sequence of cones.
+                let same_boundary = saved.boundary_edges.len() == rebuilt.boundary_edges.len()
+                    && saved
+                        .boundary_edges
+                        .iter()
+                        .zip(&rebuilt.boundary_edges)
+                        .all(|(a, b)| {
+                            a.face == b.face
+                                && a.clockwise_limit == b.clockwise_limit
+                                && a.counter_clockwise_limit == b.counter_clockwise_limit
+                        });
+                if same_boundary {
+                    *saved = rebuilt;
+                }
+            }
+        }
+        self.pseudo_normals = Some(saved);
     }
 
     /// The parts' faces in the compound's frame, each an outward normal with its vertex loop wound

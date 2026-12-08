@@ -131,6 +131,8 @@ pub(crate) mod trimesh;
 // TODO: move this elsewhere?
 #[cfg(feature = "alloc")]
 mod compound_pseudo_normals;
+#[cfg(all(test, feature = "dim2", feature = "alloc", feature = "std"))]
+mod compound_witness_tests;
 mod feature_id;
 #[cfg(feature = "dim2")]
 mod polygonal_feature2d;
