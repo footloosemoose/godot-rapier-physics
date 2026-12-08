@@ -150,23 +150,19 @@ pub fn contact_manifold_pfm_pfm<'a, ManifoldData, ContactData, S1, S2>(
                     .retain(|pt| dist >= 0.0 || pt.dist >= 0.0 || pt.dist >= dist * 5.0);
             }
 
-            // A verified witness can be the closest contact even when the clip produces
-            // points. Do not count points outside the query prediction as usable support.
-            if verified_witness {
-                manifold
-                    .points
-                    .retain(|point| point.dist <= total_prediction);
-            }
-
-            if (cfg!(feature = "dim3") || cfg!(feature = "dim2") && manifold.points.is_empty())
-                && (local_n1 == dir || verified_witness)
-            {
+            let witness_dist = (p2_1 - p1).dot(local_n1);
+            let keep_witness = if verified_witness {
+                verified_witness_is_needed(manifold, witness_dist, total_prediction)
+            } else {
+                (cfg!(feature = "dim3") || manifold.points.is_empty()) && local_n1 == dir
+            };
+            if keep_witness {
                 let contact = TrackedContact::new(
                     p1,
                     pos12.inverse_transform_point(p2_1),
                     PackedFeatureId::UNKNOWN, // TODO: We don't know what features are involved.
                     PackedFeatureId::UNKNOWN,
-                    (p2_1 - p1).dot(local_n1),
+                    witness_dist,
                 );
                 manifold.points.push(contact);
             }
@@ -195,6 +191,18 @@ pub fn contact_manifold_pfm_pfm<'a, ManifoldData, ContactData, S1, S2>(
 
     // Transfer impulses.
     manifold.match_contacts(&old_manifold_points);
+}
+
+// Even a nonempty clip can leave the verified witness as the only usable contact.
+fn verified_witness_is_needed<ManifoldData, ContactData: Copy>(
+    manifold: &mut ContactManifold<ManifoldData, ContactData>,
+    witness_dist: Real,
+    total_prediction: Real,
+) -> bool {
+    manifold
+        .points
+        .retain(|point| point.dist < total_prediction);
+    manifold.points.is_empty() && witness_dist < total_prediction
 }
 
 struct WitnessFeatures {
@@ -279,4 +287,84 @@ fn exterior_witness_features(
     let tangential = offset - witness.normal1 * offset.dot(witness.normal1);
     (witness.normal1.dot(dir) > 0.0 && tangential.length() <= 4.0 * Real::EPSILON * scale)
         .then_some(witness)
+}
+
+#[cfg(all(test, feature = "dim2", feature = "std"))]
+mod test {
+    use super::*;
+    use crate::math::Rotation;
+    use crate::shape::{Compound, CompoundFlags, ConvexPolygon, SharedShape};
+
+    #[test]
+    fn verified_witness_is_retained_when_all_clips_are_out_of_range() {
+        let mut manifold = clipped_manifold(&[0.75, 1.0]);
+        assert!(verified_witness_is_needed(&mut manifold, 0.25, 0.5));
+        assert!(manifold.points.is_empty());
+    }
+
+    #[test]
+    fn verified_witness_at_or_beyond_prediction_is_discarded() {
+        for distance in [0.5, 0.75] {
+            let mut manifold = clipped_manifold(&[1.0]);
+            assert!(!verified_witness_is_needed(&mut manifold, distance, 0.5));
+            assert!(manifold.points.is_empty());
+        }
+    }
+
+    #[test]
+    fn clipped_point_at_prediction_cannot_suppress_an_in_range_witness() {
+        let mut manifold = clipped_manifold(&[0.5, 1.0]);
+        assert!(verified_witness_is_needed(&mut manifold, 0.25, 0.5));
+        assert!(manifold.points.is_empty());
+    }
+
+    fn clipped_manifold(distances: &[Real]) -> ContactManifold<(), ()> {
+        let mut manifold = ContactManifold::new();
+        for &distance in distances {
+            manifold.points.push(TrackedContact::new(
+                Vector::ZERO,
+                Vector::Y * distance,
+                PackedFeatureId::face(1),
+                PackedFeatureId::vertex(0),
+                distance,
+            ));
+        }
+        manifold
+    }
+
+    #[test]
+    fn second_projection_can_supply_the_shared_witness_normal() {
+        let square = ConvexPolygon::from_convex_polyline_unmodified(alloc::vec![
+            Vector::ZERO,
+            Vector::new(2.0, 0.0),
+            Vector::splat(2.0),
+            Vector::new(0.0, 2.0),
+        ])
+        .unwrap();
+        let compound = Compound::with_flags(
+            alloc::vec![(Pose::IDENTITY, SharedShape::new(square))],
+            CompoundFlags::FIX_INTERNAL_EDGES,
+            None,
+        );
+        let cones = compound.part_normal_constraints(0).unwrap();
+        let p1 = Vector::X;
+        let p2 = Vector::new(1.0, 2.0);
+        let rotation = Rotation::from_angle(core::f32::consts::FRAC_PI_4 as Real);
+        let pose = Pose::from_parts(p1 - rotation * p2, rotation);
+        let dir = Vector::new(-0.5, -0.8660254).normalize();
+        let (first, _) = cones.project_witness_feature(p1, dir).unwrap();
+        let into_second = rotation.inverse();
+        let rejected = into_second * -first;
+        let (clamped, _) = cones.project_witness_feature(p2, rejected).unwrap();
+        assert!((clamped - rejected).length() > 0.1);
+        let (second, _) = cones
+            .project_witness_feature(p2, into_second * -dir)
+            .unwrap();
+
+        let witness = exterior_witness_features(&pose, Some(cones), Some(cones), p1, p1, dir)
+            .expect("the second projection is inside both cones");
+        assert!((witness.normal1 - rotation * -second).length() < 4.0 * Real::EPSILON);
+        assert_eq!(witness.feature1.unwrap().fid, PackedFeatureId::face(1));
+        assert_eq!(witness.feature2.unwrap().fid, PackedFeatureId::face(5));
+    }
 }

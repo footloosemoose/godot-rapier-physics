@@ -490,17 +490,52 @@ impl Compound {
 
     #[cfg(all(feature = "serde", feature = "dim2"))]
     fn restore_witness_features(&mut self) {
-        fn boundary_count(parts: &[Option<CompoundPseudoNormals>]) -> usize {
-            parts.iter().flatten().map(|p| p.boundary_edges.len()).sum()
-        }
-
-        let Some(saved) = self.pseudo_normals.take() else {
+        let Some(mut saved) = self.pseudo_normals.take() else {
             return;
         };
-        let target = boundary_count(&saved);
+        let target = saved
+            .iter()
+            .flatten()
+            .map(|part| part.boundary_edges.len())
+            .sum();
+        if self.recover_witness_edges(target) {
+            for (original, recovered) in saved
+                .iter_mut()
+                .zip(self.pseudo_normals.as_deref().unwrap_or_default())
+            {
+                let (Some(original), Some(recovered)) = (original, recovered) else {
+                    continue;
+                };
+                if original.boundary_edges.len() != recovered.boundary_edges.len() {
+                    continue;
+                }
+                for (original, recovered) in original
+                    .boundary_edges
+                    .iter_mut()
+                    .zip(&recovered.boundary_edges)
+                {
+                    // Only the feature identity needs reconstruction. A corner-only weld
+                    // can change the serialized angular limits without changing any edges.
+                    if original.face == recovered.face {
+                        original.feature = recovered.feature;
+                    }
+                }
+            }
+        }
+        self.pseudo_normals = Some(saved);
+    }
+
+    #[cfg(all(feature = "serde", feature = "dim2"))]
+    fn recover_witness_edges(&mut self, target: usize) -> bool {
         let mut count_for = |tolerance| {
             self.compute_pseudo_normals(tolerance);
-            boundary_count(self.pseudo_normals.as_deref().unwrap_or_default())
+            self.pseudo_normals
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .flatten()
+                .map(|part| part.boundary_edges.len())
+                .sum::<usize>()
         };
 
         // The existing wire format contains the welded boundary. Recover it from its edge
@@ -510,12 +545,12 @@ impl Compound {
         let default = Self::DEFAULT_WELD_TOLERANCE;
         let at_default = count_for(default);
         if at_default == target {
-            return;
+            return true;
         }
         let (mut low, mut high) = if at_default < target {
             let at_zero = count_for(0.0);
             if at_zero == target {
-                return;
+                return true;
             }
             (0.0, default)
         } else {
@@ -524,7 +559,7 @@ impl Compound {
             loop {
                 let count = count_for(high);
                 if count == target {
-                    return;
+                    return true;
                 }
                 if count < target || high == Real::MAX {
                     break;
@@ -540,12 +575,12 @@ impl Compound {
         while high.to_bits() - low.to_bits() > 1 {
             let middle = Real::from_bits(low.to_bits() + (high.to_bits() - low.to_bits()) / 2);
             match count_for(middle).cmp(&target) {
-                core::cmp::Ordering::Equal => return,
+                core::cmp::Ordering::Equal => return true,
                 core::cmp::Ordering::Greater => low = middle,
                 core::cmp::Ordering::Less => high = middle,
             }
         }
-        self.pseudo_normals = Some(saved);
+        false
     }
 
     /// The parts' faces in the compound's frame, each an outward normal with its vertex loop wound

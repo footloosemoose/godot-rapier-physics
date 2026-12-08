@@ -9,8 +9,7 @@ fn polygon(points: &[(Real, Real)]) -> SharedShape {
     SharedShape::new(ConvexPolygon::from_convex_polyline_unmodified(vertices).unwrap())
 }
 
-#[test]
-fn recovers_exterior_witness_without_restoring_the_shared_cut() {
+fn captured_floor_and_boot() -> (Compound, SharedShape) {
     // Four consecutive parts and the convex boot from the first unsupported Paint Studio frame.
     // Keep the captured coordinates: the adjacent normals round almost identically at f32.
     let parts: &[&[(Real, Real)]] = &[
@@ -101,10 +100,6 @@ fn recovers_exterior_witness_without_restoring_the_shared_cut() {
         (7.865, 5.605),
         (7.9125, 6.3775),
     ]);
-    let pose = Pose::from_parts(
-        Vector::new(-1814.9446, -486.59244),
-        Rotation::from_cos_sin_unchecked(0.71166927, -0.70251465),
-    );
     let floor = Compound::with_flags(
         parts
             .iter()
@@ -114,6 +109,16 @@ fn recovers_exterior_witness_without_restoring_the_shared_cut() {
         None,
     );
 
+    (floor, boot)
+}
+
+#[test]
+fn recovers_exterior_witness_without_restoring_the_shared_cut() {
+    let (floor, boot) = captured_floor_and_boot();
+    let pose = Pose::from_parts(
+        Vector::new(-1814.9446, -486.59244),
+        Rotation::from_cos_sin_unchecked(0.71166927, -0.70251465),
+    );
     for flipped in [false, true] {
         let inverse = pose.inverse();
         let (relative_pose, shape1, shape2): (
@@ -317,4 +322,45 @@ fn custom_weld_preserves_its_witness_features_in_bincode() {
         }
         assert_eq!(bytes, bincode::serialize(&loaded).unwrap());
     }
+}
+
+#[test]
+fn recovered_boot_cannot_emit_a_separated_witness_at_zero_prediction() {
+    let (floor, boot) = captured_floor_and_boot();
+    let mut manifolds: Vec<ContactManifold<(), ()>> = Vec::new();
+    let pose = Pose::new(Vector::new(-1822.1445, -492.09244), -1.6);
+    DefaultQueryDispatcher
+        .contact_manifolds(&pose, &floor, boot.as_ref(), 0.0, &mut manifolds, &mut None)
+        .unwrap();
+
+    let part = manifolds.iter().find(|m| m.subshape1 == 1).unwrap();
+    assert!(part.points.is_empty(), "{:?}", part.points);
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn corner_only_weld_keeps_its_cones_and_features_in_bincode() {
+    let corner = 11.0 + 128.0 * Real::EPSILON;
+    let floor = Compound::with_flags(
+        alloc::vec![
+            (Pose::IDENTITY, square(10.0, 10.0)),
+            (Pose::IDENTITY, square(corner, corner))
+        ],
+        CompoundFlags::FIX_INTERNAL_EDGES,
+        Some(32.0),
+    );
+    let bytes = bincode::serialize(&floor).unwrap();
+    let restored: Compound = bincode::deserialize(&bytes).unwrap();
+    for compound in [&floor, &restored] {
+        let cones = compound.part_normal_constraints(0).unwrap();
+        assert_eq!(cones.boundary_edges.len(), 4);
+        assert!(cones
+            .project_witness_feature(Vector::splat(11.0), Vector::ONE.normalize())
+            .is_none());
+        let (normal, edge) = cones
+            .project_witness_feature(Vector::new(10.5, 10.0), -Vector::Y)
+            .unwrap();
+        assert_eq!((normal, edge.fid), (-Vector::Y, PackedFeatureId::face(1)));
+    }
+    assert_eq!(bytes, bincode::serialize(&restored).unwrap());
 }
