@@ -310,12 +310,12 @@ impl Compound {
                     alloc::vec![triangle.a, triangle.b, triangle.c]
                 };
 
+                let reversed = signed_area(&corners) < 0.0;
                 let mut outline: Vec<Vector> = corners
                     .into_iter()
                     .map(|corner| part_pos.transform_point(corner))
                     .collect();
 
-                let reversed = signed_area(&outline) < 0.0;
                 if reversed {
                     outline.reverse();
                 }
@@ -471,7 +471,12 @@ impl Compound {
                             } else {
                                 index
                             };
-                            polygon.edge_feature(index)
+                            let mut feature = polygon.edge_feature(index);
+                            if *reversed {
+                                feature.vertices.swap(0, 1);
+                                feature.vids.swap(0, 1);
+                            }
+                            feature
                         }),
                     });
                 }
@@ -485,31 +490,59 @@ impl Compound {
 
     #[cfg(all(feature = "serde", feature = "dim2"))]
     fn restore_witness_features(&mut self) {
-        let Some(mut saved) = self.pseudo_normals.take() else {
+        fn boundary_count(parts: &[Option<CompoundPseudoNormals>]) -> usize {
+            parts.iter().flatten().map(|p| p.boundary_edges.len()).sum()
+        }
+
+        let Some(saved) = self.pseudo_normals.take() else {
             return;
         };
-        self.compute_pseudo_normals(Self::DEFAULT_WELD_TOLERANCE);
-        if let Some(rebuilt) = self.pseudo_normals.take() {
-            for (saved, rebuilt) in saved.iter_mut().zip(rebuilt) {
-                let (Some(saved), Some(rebuilt)) = (saved, rebuilt) else {
-                    continue;
-                };
-                // The fork uses the default weld. An old snapshot with a different weld may
-                // encode a different boundary. Leave its constraints in place and only attach
-                // features when the rebuilt part has exactly the same sequence of cones.
-                let same_boundary = saved.boundary_edges.len() == rebuilt.boundary_edges.len()
-                    && saved
-                        .boundary_edges
-                        .iter()
-                        .zip(&rebuilt.boundary_edges)
-                        .all(|(a, b)| {
-                            a.face == b.face
-                                && a.clockwise_limit == b.clockwise_limit
-                                && a.counter_clockwise_limit == b.counter_clockwise_limit
-                        });
-                if same_boundary {
-                    *saved = rebuilt;
+        let target = boundary_count(&saved);
+        let mut count_for = |tolerance| {
+            self.compute_pseudo_normals(tolerance);
+            boundary_count(self.pseudo_normals.as_deref().unwrap_or_default())
+        };
+
+        // The existing wire format contains the welded boundary. Recover it from its edge
+        // count: increasing the tolerance only merges corner sets, so a shared edge never
+        // becomes exterior. Equal counts therefore select exactly the same exterior edges,
+        // even when consecutive edges have indistinguishable normals.
+        let default = Self::DEFAULT_WELD_TOLERANCE;
+        let at_default = count_for(default);
+        if at_default == target {
+            return;
+        }
+        let (mut low, mut high) = if at_default < target {
+            let at_zero = count_for(0.0);
+            if at_zero == target {
+                return;
+            }
+            (0.0, default)
+        } else {
+            let mut low = default;
+            let mut high = default * 2.0;
+            loop {
+                let count = count_for(high);
+                if count == target {
+                    return;
                 }
+                if count < target || high == Real::MAX {
+                    break;
+                }
+                low = high;
+                high = (high * 2.0).min(Real::MAX);
+            }
+            (low, high)
+        };
+
+        // Float bits order nonnegative, finite tolerances numerically. Search this spacing so
+        // recovery includes thresholds between consecutive representable tolerances.
+        while high.to_bits() - low.to_bits() > 1 {
+            let middle = Real::from_bits(low.to_bits() + (high.to_bits() - low.to_bits()) / 2);
+            match count_for(middle).cmp(&target) {
+                core::cmp::Ordering::Equal => return,
+                core::cmp::Ordering::Greater => low = middle,
+                core::cmp::Ordering::Less => high = middle,
             }
         }
         self.pseudo_normals = Some(saved);
@@ -1418,8 +1451,15 @@ fn outline_edges(outline: &[Vector]) -> impl Iterator<Item = (Vector, Vector)> +
 /// Twice the area enclosed by a closed outline, negative when it is wound clockwise.
 #[cfg(feature = "dim2")]
 fn signed_area(outline: &[Vector]) -> Real {
+    let Some(&origin) = outline.first() else {
+        return 0.0;
+    };
     outline_edges(outline)
-        .map(|(a, b)| a.x * b.y - a.y * b.x)
+        .map(|(a, b)| {
+            let a = a - origin;
+            let b = b - origin;
+            a.perp_dot(b)
+        })
         .sum()
 }
 

@@ -138,6 +138,26 @@ pub fn contact_manifold_pfm_pfm<'a, ManifoldData, ContactData, S1, S2>(
                 false,
             );
 
+            if normal_constraints1.is_some() || normal_constraints2.is_some() {
+                // HACK: some normal correction can lead to very incorrect penetration
+                //       depth, e.g., if the other object extends very far toward that direction.
+                //       This is caused by the locality of the convex/convex check.
+                //       I haven’t found a good mathematically robust approach to account for
+                //       that locally, so for now, we eliminate points that are large divergence
+                //       relative to the unconstrained penetration distance.
+                manifold
+                    .points
+                    .retain(|pt| dist >= 0.0 || pt.dist >= 0.0 || pt.dist >= dist * 5.0);
+            }
+
+            // A verified witness can be the closest contact even when the clip produces
+            // points. Do not count points outside the query prediction as usable support.
+            if verified_witness {
+                manifold
+                    .points
+                    .retain(|point| point.dist <= total_prediction);
+            }
+
             if (cfg!(feature = "dim3") || cfg!(feature = "dim2") && manifold.points.is_empty())
                 && (local_n1 == dir || verified_witness)
             {
@@ -149,18 +169,6 @@ pub fn contact_manifold_pfm_pfm<'a, ManifoldData, ContactData, S1, S2>(
                     (p2_1 - p1).dot(local_n1),
                 );
                 manifold.points.push(contact);
-            }
-
-            if normal_constraints1.is_some() || normal_constraints2.is_some() {
-                // HACK: some normal correction can lead to very incorrect penetration
-                //       depth, e.g., if the other object extends very far toward that direction.
-                //       This is caused by the locality of the convex/convex check.
-                //       I haven’t found a good mathematically robust approach to account for
-                //       that locally, so for now, we eliminate points that are large divergence
-                //       relative to the unconstrained penetration distance.
-                manifold
-                    .points
-                    .retain(|pt| dist >= 0.0 || pt.dist >= 0.0 || pt.dist >= dist * 5.0);
             }
 
             // Adjust points to take the radius into account.
@@ -211,32 +219,57 @@ fn exterior_witness_features(
 
     let p2 = pos12.inverse_transform_point(p2_1);
     let into_shape2 = pos12.rotation.inverse();
-    let witness = if let Some(constraint) = constraints1 {
-        let (normal1, feature1) = constraint.project_witness_feature(p1, dir)?;
-        let normal2 = into_shape2 * -normal1;
-        let feature2 = if let Some(constraint) = constraints2 {
-            let (corrected, feature) = constraint.project_witness_feature(p2, normal2)?;
-            if (corrected - normal2).length() > 4.0 * Real::EPSILON {
-                return None;
+    let dir2 = into_shape2 * -dir;
+    let witness = match (constraints1, constraints2) {
+        (Some(constraint1), Some(constraint2)) => {
+            let (n1, _) = constraint1.project_witness_feature(p1, dir)?;
+            let (n2, _) = constraint2.project_witness_feature(p2, dir2)?;
+            let n2_in_first = pos12.rotation * -n2;
+
+            // With two exterior cones, either side's projection can be the closest shared
+            // direction. Check both projections and their midpoint against both features.
+            let shared = |normal1: Vector| {
+                let normal2 = into_shape2 * -normal1;
+                let (corrected1, feature1) = constraint1.project_witness_feature(p1, normal1)?;
+                let (corrected2, feature2) = constraint2.project_witness_feature(p2, normal2)?;
+                let roundoff = 16.0 * Real::EPSILON * Real::EPSILON;
+                ((corrected1 - normal1).length_squared() <= roundoff
+                    && (corrected2 - normal2).length_squared() <= roundoff)
+                    .then_some(WitnessFeatures {
+                        normal1,
+                        normal2,
+                        feature1: Some(feature1),
+                        feature2: Some(feature2),
+                    })
+            };
+            [(n1 + n2_in_first).normalize_or(n1), n1, n2_in_first]
+                .into_iter()
+                .filter_map(shared)
+                .min_by(|a, b| {
+                    (a.normal1 - dir)
+                        .length_squared()
+                        .total_cmp(&(b.normal1 - dir).length_squared())
+                })?
+        }
+        (Some(constraint), None) => {
+            let (normal1, feature1) = constraint.project_witness_feature(p1, dir)?;
+            WitnessFeatures {
+                normal1,
+                normal2: into_shape2 * -normal1,
+                feature1: Some(feature1),
+                feature2: None,
             }
-            Some(feature)
-        } else {
-            None
-        };
-        WitnessFeatures {
-            normal1,
-            normal2,
-            feature1: Some(feature1),
-            feature2,
         }
-    } else {
-        let (normal2, feature2) = constraints2?.project_witness_feature(p2, into_shape2 * -dir)?;
-        WitnessFeatures {
-            normal1: pos12.rotation * -normal2,
-            normal2,
-            feature1: None,
-            feature2: Some(feature2),
+        (None, Some(constraint)) => {
+            let (normal2, feature2) = constraint.project_witness_feature(p2, dir2)?;
+            WitnessFeatures {
+                normal1: pos12.rotation * -normal2,
+                normal2,
+                feature1: None,
+                feature2: Some(feature2),
+            }
         }
+        (None, None) => return None,
     };
 
     // The selected normal must still line up with the original anchors. Budget for roundoff in

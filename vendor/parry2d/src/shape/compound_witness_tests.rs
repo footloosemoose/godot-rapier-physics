@@ -1,6 +1,7 @@
 use crate::math::{Pose, Real, Rotation, Vector};
+use crate::query::details::NormalConstraints;
 use crate::query::{ContactManifold, DefaultQueryDispatcher, PersistentQueryDispatcher};
-use crate::shape::{Compound, CompoundFlags, ConvexPolygon, SharedShape};
+use crate::shape::{Compound, CompoundFlags, ConvexPolygon, PackedFeatureId, SharedShape};
 use alloc::vec::Vec;
 
 fn polygon(points: &[(Real, Real)]) -> SharedShape {
@@ -160,7 +161,9 @@ fn recovers_exterior_witness_without_restoring_the_shared_cut() {
                             } else {
                                 point.local_p1
                             };
-                            witness.x > -1827.7917
+                            let feature = if flipped { point.fid2 } else { point.fid1 };
+                            feature == PackedFeatureId::face(7)
+                                && witness.x > -1827.7917
                                 && witness.x < -1805.012
                                 && (point.dist + 9.017448).abs() < 0.01
                         })
@@ -175,5 +178,143 @@ fn recovers_exterior_witness_without_restoring_the_shared_cut() {
                 "a shared cut generated a contact"
             );
         }
+    }
+}
+
+#[test]
+fn translated_slivers_keep_exterior_face_normals() {
+    let offset = 200_000.0;
+    let outlines = [
+        [(-4.0, -1.0), (0.0, -0.52), (1.0, 0.0), (-4.0, 1.0)],
+        [(0.0, -0.52), (4.0, -0.01), (4.0, 0.01), (1.0, 0.0)],
+    ];
+    let floor = Compound::with_flags(
+        outlines
+            .iter()
+            .map(|part| {
+                let points = part.map(|(x, y)| (x + offset, y + offset));
+                (Pose::IDENTITY, polygon(&points))
+            })
+            .collect(),
+        CompoundFlags::FIX_INTERNAL_EDGES,
+        None,
+    );
+    let right = floor.part_normal_constraints(1).unwrap();
+    let (normal, feature) = right
+        .project_witness_feature(Vector::new(offset + 2.0, offset - 0.265625), -Vector::Y)
+        .expect("the lower exterior of the right sliver");
+    assert_eq!(feature.fid, PackedFeatureId::face(1));
+    assert!(normal.y < -0.9, "{normal:?}");
+    assert!(right
+        .project_witness_feature(Vector::new(offset + 2.0, offset - 0.265625), Vector::Y)
+        .is_none());
+
+    // The feature order and the manifold normal must agree even when the shapes' local
+    // coordinates are far from their origin.
+    let boot = polygon(&[(-1.0, -0.5), (1.0, -0.5), (1.0, 0.5), (-1.0, 0.5)]);
+    let mut manifolds: Vec<ContactManifold<(), ()>> = Vec::new();
+    let pose = Pose::new(Vector::new(offset - 0.75, offset - 0.375), 0.2);
+    DefaultQueryDispatcher
+        .contact_manifolds(&pose, &floor, boot.as_ref(), 0.0, &mut manifolds, &mut None)
+        .unwrap();
+    for manifold in manifolds.iter().filter(|m| m.subshape1 == 1) {
+        let polygon = floor.shapes()[1].1.as_convex_polygon().unwrap();
+        for point in &manifold.points {
+            if let crate::shape::FeatureId::Face(face) = point.fid1.unpack() {
+                assert!(
+                    manifold
+                        .local_n1
+                        .dot(polygon.normals()[(face / 2) as usize])
+                        > 0.0
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn endpoint_ties_are_stable_when_cones_are_reordered() {
+    let floor = Compound::with_flags(
+        alloc::vec![(Pose::IDENTITY, square(0.0, 0.0))],
+        CompoundFlags::FIX_INTERNAL_EDGES,
+        None,
+    );
+    let mut cones = floor.part_normal_constraints(0).unwrap().clone();
+    let dir = Vector::ONE.normalize();
+    for _ in 0..2 {
+        let (_, feature) = cones.project_witness_feature(Vector::ONE, dir).unwrap();
+        assert_eq!(feature.fid, PackedFeatureId::face(3));
+        cones.boundary_edges.reverse();
+    }
+}
+
+#[test]
+fn two_constrained_parts_clip_their_exterior_faces_in_both_orders() {
+    let floor = Compound::with_flags(
+        alloc::vec![(
+            Pose::IDENTITY,
+            polygon(&[(-1.0, -0.5), (1.0, -0.5), (1.0, 0.5), (-1.0, 0.5)])
+        )],
+        CompoundFlags::FIX_INTERNAL_EDGES,
+        None,
+    );
+    let boot = Compound::with_flags(
+        alloc::vec![(
+            Pose::IDENTITY,
+            polygon(&[(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)])
+        )],
+        CompoundFlags::FIX_INTERNAL_EDGES,
+        None,
+    );
+    let pose = Pose::translation(0.125, 0.8);
+    for (pos, a, b, flipped) in [
+        (pose, &floor, &boot, false),
+        (pose.inverse(), &boot, &floor, true),
+    ] {
+        let mut manifolds: Vec<ContactManifold<(), ()>> = Vec::new();
+        DefaultQueryDispatcher
+            .contact_manifolds(&pos, a, b, 0.0, &mut manifolds, &mut None)
+            .unwrap();
+        let manifold = &manifolds[0];
+        assert_eq!(manifold.points.len(), 2);
+        assert!(manifold.points.iter().all(|p| {
+            let floor_face = if flipped { p.fid2 } else { p.fid1 };
+            floor_face == PackedFeatureId::face(5) && (p.dist + 0.2).abs() < 1.0e-5
+        }));
+    }
+}
+
+fn square(x: Real, y: Real) -> SharedShape {
+    polygon(&[(x, y), (x + 1.0, y), (x + 1.0, y + 1.0), (x, y + 1.0)])
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn custom_weld_preserves_its_witness_features_in_bincode() {
+    let ulp = 8.0 * Real::EPSILON;
+    for (tolerance, gap, count) in [(0.0, ulp, 4), (32.0, 16.0 * ulp, 3)] {
+        let floor = Compound::with_flags(
+            alloc::vec![
+                (Pose::IDENTITY, square(10.0, 10.0)),
+                (Pose::IDENTITY, square(11.0 + gap, 10.0))
+            ],
+            CompoundFlags::FIX_INTERNAL_EDGES,
+            Some(tolerance),
+        );
+        let bytes = bincode::serialize(&floor).unwrap();
+        let loaded: Compound = bincode::deserialize(&bytes).unwrap();
+        for index in 0..2 {
+            let before = floor.part_normal_constraints(index).unwrap();
+            let after = loaded.part_normal_constraints(index).unwrap();
+            assert_eq!(after.boundary_edges.len(), count);
+            for edge in &before.boundary_edges {
+                let feature = edge.feature.unwrap();
+                let point = (feature.vertices[0] + feature.vertices[1]) * 0.5;
+                let (normal, found) = after.project_witness_feature(point, edge.face).unwrap();
+                assert_eq!(feature.fid, found.fid);
+                assert_eq!(edge.face, normal);
+            }
+        }
+        assert_eq!(bytes, bincode::serialize(&loaded).unwrap());
     }
 }

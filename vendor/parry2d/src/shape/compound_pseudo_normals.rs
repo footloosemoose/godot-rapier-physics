@@ -42,8 +42,8 @@ impl CompoundEdgeCone {
             && !turns_clockwise(dir, self.counter_clockwise_limit)
     }
 
-    /// Projects a witness in the interior of this exterior edge into its normal cone.
-    fn project_witness(&self, point: Vector, dir: Vector) -> Option<(Vector, PolygonalFeature)> {
+    /// Projects an exterior witness into this edge's normal cone.
+    fn project_witness(&self, point: Vector, dir: Vector) -> Option<WitnessEdge> {
         let feature = self.feature?;
         let [a, b] = feature.vertices;
         let edge = b - a;
@@ -57,19 +57,26 @@ impl CompoundEdgeCone {
         let along = tangent.dot(offset);
         // Allow roundoff from the support query and the part's local transform.
         let tolerance = 4.0 * Real::EPSILON * a.abs().max(b.abs()).max(point.abs()).max_element();
-        if along < -tolerance
-            || along > length + tolerance
-            || (offset - tangent * along).length() > tolerance
-        {
+        let distance = (offset - tangent * along.clamp(0.0, length)).length_squared();
+        if distance > tolerance * tolerance {
             return None;
         }
 
         let normal = self.clamped(dir);
         // At an endpoint, the raw witness direction must itself fit the exterior cone.
         // A cut and a surface share an endpoint but do not share a normal.
-        (along > tolerance && along < length - tolerance
-            || (normal - dir).length() <= 4.0 * Real::EPSILON)
-            .then_some((normal, feature))
+        let interior = along > tolerance && along < length - tolerance;
+        let correction = (normal - dir).length_squared();
+        let outward = Vector::new(edge.y, -edge.x);
+        (normal.dot(outward) > 0.0
+            && (interior || correction <= 16.0 * Real::EPSILON * Real::EPSILON))
+            .then_some(WitnessEdge {
+                normal,
+                feature,
+                interior,
+                distance,
+                correction,
+            })
     }
 
     /// The direction in this cone closest to `dir`.
@@ -82,6 +89,15 @@ impl CompoundEdgeCone {
             self.counter_clockwise_limit
         }
     }
+}
+
+#[cfg(all(feature = "alloc", feature = "dim2"))]
+struct WitnessEdge {
+    normal: Vector,
+    feature: PolygonalFeature,
+    interior: bool,
+    distance: Real,
+    correction: Real,
 }
 
 /// The outward normal cones of one [`Compound`](crate::shape::Compound) part.
@@ -112,7 +128,15 @@ impl NormalConstraints for CompoundPseudoNormals {
     ) -> Option<(Vector, PolygonalFeature)> {
         self.boundary_edges
             .iter()
-            .find_map(|edge| edge.project_witness(point, dir))
+            .filter_map(|edge| edge.project_witness(point, dir))
+            .min_by(|a, b| {
+                b.interior
+                    .cmp(&a.interior)
+                    .then_with(|| a.distance.total_cmp(&b.distance))
+                    .then_with(|| a.correction.total_cmp(&b.correction))
+                    .then_with(|| a.feature.fid.0.cmp(&b.feature.fid.0))
+            })
+            .map(|edge| (edge.normal, edge.feature))
     }
 
     /// Projects `dir` onto the closest direction the part's outline can face.
