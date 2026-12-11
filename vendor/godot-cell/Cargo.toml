@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.94"
 name = "godot-cell"
-version = "0.5.5"
+version = "0.5.6"
 build = false
 autolib = false
 autobins = false

@@ -5,7 +5,8 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-// Patched for Footloose Moose's Rapier fork (vendor/godot-cell, from godot-cell 0.5.5). Two changes to the blocking cell:
+// Patched for Footloose Moose's Rapier fork (vendor/godot-cell, from godot-cell 0.5.5; carried to 0.5.6 unchanged: 0.5.6 changed
+// only this file's ThreadTracker storage, which the tracker below replaces). Two changes to the blocking cell:
 //
 // 1. A thread that has made its mutable borrow inaccessible (`base_mut()`, e.g. while a Godot callback runs) no longer
 //    keeps other threads out: while no accessible mutable borrow exists, any thread may borrow, with the same rules a
